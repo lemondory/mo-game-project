@@ -5,10 +5,31 @@
 #include <asio/steady_timer.hpp>
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace mo::net {
+
+std::size_t socket_session_buffer_reservation(const SocketConfig& config) {
+    constexpr auto one_frame = protocol::max_control_packet_bytes + transport::length_prefix_bytes;
+    if (!config.transport.receive_chunk || !config.transport.send_messages ||
+        config.receive_buffer_bytes < one_frame ||
+        config.transport.receive_chunk > config.receive_buffer_bytes - one_frame ||
+        config.transport.send_bytes < one_frame || !config.frames_per_turn ||
+        config.processing_budget <= std::chrono::microseconds::zero())
+        throw std::invalid_argument("invalid socket session bounds");
+    // Session에 있는 기한 검증도 같은 경로로 수행한다. 소켓이나 타이머는 생성하지 않는다.
+    const session::Session validated(config.session, protocol::SessionId{1}, 1, session::Clock::now());
+    std::size_t bytes = 0;
+    for (const auto part : {config.transport.send_bytes, config.receive_buffer_bytes,
+                           config.transport.receive_chunk, protocol::max_control_packet_bytes, one_frame}) {
+        if (part > std::numeric_limits<std::size_t>::max() - bytes)
+            throw std::invalid_argument("socket session buffer reservation overflow");
+        bytes += part;
+    }
+    return bytes;
+}
 
 struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
     SerialExecutor serial;
@@ -35,12 +56,8 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
           frames(protocol::max_control_packet_bytes, config.receive_buffer_bytes),
           timer(serial), on_closed(std::move(closed)) {
         constexpr auto one_frame = protocol::max_control_packet_bytes + transport::length_prefix_bytes;
-        // 불완전 프레임을 보관한 상태에서도 수신 청크 한 개를 전부 받을 수 있어야 한다.
-        if (!config.transport.receive_chunk || config.receive_buffer_bytes < one_frame ||
-            config.transport.receive_chunk > config.receive_buffer_bytes - one_frame ||
-            config.transport.send_bytes < one_frame || !config.frames_per_turn ||
-            config.processing_budget <= std::chrono::microseconds::zero() || !on_closed)
-            throw std::invalid_argument("invalid socket session bounds or callback");
+        (void)socket_session_buffer_reservation(config);
+        if (!on_closed) throw std::invalid_argument("socket session close callback required");
         output.reserve(one_frame);
     }
 

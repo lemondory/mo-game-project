@@ -13,7 +13,7 @@
   구현됨       구현됨        구현됨          구현됨           이후 연동       기반 구현됨
 ```
 
-메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료를 cpp-network의 로컬 기능 브랜치에 구현했고, 이 브랜치에서는 세션 종료를 완료 이벤트에 연결합니다. 다음은 다중 연결 관리와 부하 검증입니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
+메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 다중 연결 관리와 전체 버퍼 예산을 추가합니다. 다음은 다중 연결 부하 검증입니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
 
 네트워크 송수신은 별도 저장소인 [cpp-network](https://github.com/lemondory/cpp-network)에서 standalone Asio 기반으로 개발합니다. 바이트 송수신·대기량 제한·즉시 종료를 담당하며, 이 저장소의 `server/net/`이 그 위에 게임 세션을 연결합니다. [cpp-db](https://github.com/lemondory/cpp-db)는 드라이버 선택 전의 프로젝트 구조만 준비했습니다.
 
@@ -106,12 +106,24 @@ flowchart LR
 **[소켓 세션](server/net/socket_session.cpp)** — 위 세션을 cpp-network의 실제 TCP 연결에 붙입니다. 기본 빌드에는 포함되지 않으며 `MO_BUILD_SOCKET_SESSION=ON`일 때만 빌드합니다.
 
 - 연결의 수신·송신 처리와 세션 타이머를 하나의 strand에서 실행해 잠금 없이 직렬화합니다. 소켓 타입을 strand 실행기로 제한해 다른 실행 문맥이 끼어들지 못하게 합니다.
-- 세션이 입력을 받을 수 없거나 수신 버퍼 여유가 한 번 읽기 크기보다 작으면 다음 읽기를 허용하지 않습니다. 송신이 막히면 입력 처리도 멈춰 연결별 송수신 대기량을 제한합니다. 이 상한은 프로세스 전체 메모리나 다른 연결의 응답성을 보장하지 않으며, 전체 연결 수·작업량 제한은 후속 범위입니다.
+- 세션이 입력을 받을 수 없거나 수신 버퍼 여유가 한 번 읽기 크기보다 작으면 다음 읽기를 허용하지 않습니다. 송신이 막히면 입력 처리도 멈춰 연결별 송수신 대기량을 제한합니다. 이 상한은 프로세스 전체 메모리나 다른 연결의 응답성을 보장하지 않으며, 아래 SocketHost가 연결 수와 전체 논리적 버퍼 예약량을 제한합니다. 프로세스 전체 메모리와 CPU 사용량 상한은 별도 측정 대상입니다.
 - 한 번에 처리할 프레임 수와 시간에 상한을 두고, 남은 프레임은 다음 차례로 넘깁니다.
 - 거절 ACK를 수락하면 cpp-network의 `close_after_flush`로 로컬 쓰기를 끝내고 종료합니다. 종료 완료 이벤트가 세션을 마무리하므로 송신 대기량을 주기적으로 조회하지 않습니다. 세션의 기존 종료 기한과 즉시 취소 정책은 유지합니다.
 - 로컬 송신 수락량과 전체 쓰기 성공량을 각각 집계합니다. 쓰기 완료는 원격 수신·처리 확인을 의미하지 않습니다.
 
 `socket-session-demo`는 localhost의 실제 소켓으로 Handshake·Ping·Pong을 주고받는 예제입니다.
+
+**[다중 연결 호스트](server/net/socket_host.hpp)** — cpp-network Listener와 SocketSession을 조립합니다. 소켓 선택 빌드에서 `mo::socket_host` 타깃을 링크해 사용합니다.
+
+- `HostConfig`의 `max_connections`와 `max_buffer_bytes`를 함께 적용합니다. 세션 하나에 `send_bytes + receive_buffer_bytes + receive_chunk + 최대 출력 패킷 + 최대 출력 프레임`을 예약하고, 연결 한도와 버퍼 예산이 허용하는 세션 수 중 작은 쪽까지만 수락합니다. 동시 송수신으로 상한을 넘는 상황을 막기 위해, 실제 사용량보다 보수적인 예약량을 씁니다.
+- 이 값은 **논리적 버퍼 상한**입니다. 컨테이너 여유 공간, 객체·대기열 메타데이터, 커널 소켓 버퍼 및 프로세스 전체 메모리를 포함하지 않습니다. 송신 항목 수는 세션별 `send_messages`와 연결 수로 별도 제한됩니다.
+- 상한에 도달하면 accept를 중단합니다. 커널 backlog에서 TCP 연결이 성립해도 아직 세션 등록이나 handshake 승인을 받은 것은 아닙니다. 세션 종료 통지를 받으면 등록을 제거하고 예약량을 반환한 다음 수락을 재개합니다. Listener에서 호스트로 전달 중인 소켓도 최대 한 개입니다.
+- 호스트의 등록·해제와 콜백은 한 strand에서 직렬 실행하고, 세션마다 별도 strand를 사용합니다. ID는 호스트 수명 안에서 재사용하지 않으며 세대 토큰도 동일한 고유 값으로 부여합니다. 호스트 재시작을 넘어서는 영속 ID는 아닙니다.
+- `stats()`는 일관된 스냅샷으로 활성·누적 연결 수, 수락 중단 횟수와 예약량 최고치를 제공합니다. 이는 연결별 순간 버퍼 사용량이나 지연의 측정값이 아닙니다.
+- `close()`는 수락을 멈추고 모든 세션을 **즉시 취소**합니다. 송신 drain은 보장하지 않습니다. Listener와 등록된 모든 세션의 종료 통지를 받은 뒤 `on_closed`를 한 번 호출합니다. 취소 완료 핸들러까지 회수하도록 실행 문맥을 계속 실행해야 합니다.
+- 파괴도 종료를 요청하며, 작업이 진행되는 동안 내부 상태를 유지합니다. 콜백의 소유권 순환은 만들지 않습니다. 세션 종료 콜백에서 예외가 발생하면 전체 호스트를 종료하고 원인을 반환합니다.
+
+호스트 검사는 여러 클라이언트의 ID·응답 분리, 연결 수·버퍼 예산에 따른 수락 중단·재개, timeout·거절·잘못된 입력 뒤 용량 반환, 전체 종료, 객체·실행 문맥 수명, 콜백 예외, 잘못된 설정, 동시 종료와 4개 worker에서 반복 접속·해제를 다룹니다. 장시간·대규모 부하 검증은 후속 일감입니다.
 
 송신 대기열 수락·로컬 쓰기 완료·클라이언트 처리 완료는 서로 다릅니다. 현재 송신 기한은 세션 응답이 로컬 송신 대기열에 수락되지 못한 시간을 제한합니다. 응답을 읽지 않는 상대가 일정 시간 안에 반드시 이 기한을 넘는다고 가정하지 않습니다. 게임 상태 처리 지연을 판단할 확인 응답과 재동기화 정책은 snapshot 설계 때 정의합니다.
 
@@ -126,6 +138,8 @@ flowchart LR
 초기 소켓 통합 커밋 `278f8ae`는 2026-11-21 [원격 검증](https://github.com/lemondory/mo-game-project/actions/runs/44768364610)에서 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 **8개 구성 모두 CTest 49개를 통과**했습니다. 첫 Windows 검사에서는 즉시 종료를 EOF로만 가정한 테스트가 실패했습니다. 서버 종료를 기다릴 때만 연결 리셋도 허용하도록 수정했고, 응답 교환과 거절 ACK 전달·EOF 검사는 유지했습니다. 당시 의존성 cpp-network `75f8f7d`도 [독립 CI 8개 구성](https://github.com/lemondory/cpp-network/actions/runs/44767756982)이 모두 통과했습니다.
 
 종료 이벤트 연동 커밋 `078e3ec`은 cpp-network `66792b0`을 사용해 2026-11-21~22 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 49개를 통과**했습니다. 2026-11-22 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/45032390514)도 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 8개 구성에서 각각 49개를 통과했습니다. 거절 ACK 검사는 종료 기한을 30초로 설정하고 5초 안에 ACK·쓰기 완료 집계·EOF·종료 통지를 확인해, 기한 만료를 기다리지 않고 완료 이벤트로 끝나는지 검사합니다. 현재 고정한 `6f4af48`은 같은 네트워크 코드에 원격 검증 문서만 추가한 커밋입니다.
+
+다중 연결 호스트는 2026-11-26 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 59개를 통과**했습니다. 기존 49개에 호스트 검사 10개를 추가했습니다. 이 기능 브랜치는 로컬 검증 상태이며 원격 CI는 아직 실행하지 않았습니다.
 
 이 결과는 기능·오류 검사이며 실제 네트워크 성능이나 서비스 준비 상태의 검증은 아닙니다.
 
@@ -184,7 +198,7 @@ mo-game-project/
   server/
     runtime/                # Room 실행기, 명령 큐, 지연 히스토그램
     session/                # 연결 상태·협상·기한·제한된 응답, socket 의존 없음
-    net/                    # 세션과 실제 TCP 연결 조립 (선택 빌드)
+    net/                    # TCP 세션·다중 연결 호스트 (선택 빌드)
     apps/
       room-runtime-demo/    # 프로세스 내부 실행 예제
       room-runtime-bench/   # 부하·지연 측정 하네스
@@ -255,15 +269,15 @@ cmake --build --preset macos-release
 
 ### 소켓 세션 통합 빌드 (선택)
 
-현재 브랜치의 cpp-network 고정 커밋 `6f4af48`은 원격 `feature/drain-close`에 게시돼 있습니다. 아래 원격 clone 절차로 준비하거나, 기존 로컬 worktree에서는 다음과 같이 구성합니다.
+현재 브랜치의 cpp-network 고정 커밋 `6f4af48`은 원격 `develop`에 통합돼 있습니다. 아래 원격 clone 절차로 준비하거나, 기존 로컬 worktree에서는 다음과 같이 구성합니다.
 
 ```sh
-# out/game-drain-events에서 실행. 기존 소켓 통합 작업 트리는 유지합니다.
-cmake --preset macos-debug -B ../game-drain-debug -DMO_BUILD_SOCKET_SESSION=ON \
+# out/game-network-host에서 실행. 기존 작업 트리는 유지합니다.
+cmake --preset macos-debug -B ../game-host-debug -DMO_BUILD_SOCKET_SESSION=ON \
   -DMO_CPP_NETWORK_SOURCE_DIR="$PWD/../network-drain-close" \
   -DCPP_NETWORK_ASIO_ROOT="$PWD/../../third-party/cpp-network/third-party/asio"
-cmake --build ../game-drain-debug --parallel 4
-ctest --test-dir ../game-drain-debug --output-on-failure --no-tests=error
+cmake --build ../game-host-debug --parallel 4
+ctest --test-dir ../game-host-debug --output-on-failure --no-tests=error
 ```
 
 실제 TCP 소켓으로 세션을 검증할 때만 필요합니다. 기본 빌드는 아래 준비 없이 동작합니다. 외부 라이브러리는 자동으로 내려받지 않습니다. [cmake/network-dependencies.json](cmake/network-dependencies.json)의 cpp-network 커밋과 로컬 HEAD가 다르면 구성을 거절하며, Asio는 헤더의 버전을 검사합니다. 자동 검사는 두 저장소 모두 기록된 커밋을 가져옵니다. 로컬 작업 트리의 수정 여부까지 강제하지는 않습니다.
@@ -297,14 +311,14 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | P4 | Unreal 샘플 완성: 예측·보정·재접속 UX와 클라이언트 지표 | 미착수 |
 | P5 | 서비스 준비: fuzz·soak·인증·배포·복구 runbook과 출시 게이트 | 미착수 |
 
-게임 입력을 연결하기 전에 공통 네트워크 작업을 다음 순서로 진행합니다. 완료한 기능 브랜치는 원격 게시·플랫폼 CI까지 통과했으며, 큰 작업별 브랜치와 worktree를 유지합니다. main 병합은 별도 단계입니다.
+게임 입력을 연결하기 전에 공통 네트워크 작업을 다음 순서로 진행합니다. 선행 기능은 플랫폼 CI를 확인하고 2026-11-26 develop에 PR을 통한 fast-forward로 통합했습니다. 커밋 SHA와 고정 의존성을 보존했으며 새 구간에 merge commit은 없습니다. 큰 작업별 브랜치와 worktree를 유지하고, main 승격·버전 태그·배포는 별도 단계입니다.
 
 | 작업 | 저장소·브랜치 | 상태 |
 | --- | --- | --- |
-| 연결 수락·접속 | cpp-network / feature/accept-connect | 로컬 검증 및 원격 8개 구성 각각 21개 통과 |
-| 송신 완료·기한이 있는 종료 | cpp-network / feature/drain-close | 로컬 4개·원격 8개 구성 각각 31개, 일반 빌드의 설치 소비자 2개 통과 |
-| 세션의 종료 이벤트 연결 | 게임 / feature/socket-drain-events | 로컬 4개·원격 8개 구성 각각 49개 검사 통과 |
-| 다중 연결 관리 | 게임 / feature/network-host (예정) | 세션 등록·해제, 연결 수·총 대기량 제한, 서버 전체 종료 |
+| 연결 수락·접속 | cpp-network / [PR #1](https://github.com/lemondory/cpp-network/pull/1) | develop 통합, 원격 8개 구성 각각 21개 통과 |
+| 송신 완료·기한이 있는 종료 | cpp-network / [PR #2](https://github.com/lemondory/cpp-network/pull/2) | develop 통합, 원격 8개 구성 각각 31개 및 일반 빌드의 설치 소비자 2개 통과 |
+| 소켓 세션·종료 이벤트 연결 | 게임 / [PR #2](https://github.com/lemondory/mo-game-project/pull/2), [PR #3](https://github.com/lemondory/mo-game-project/pull/3) | develop 통합, 원격 8개 구성 각각 49개 검사 통과 |
+| 다중 연결 관리 | 게임 / feature/network-host | 세션 등록·해제, 연결 수·전체 버퍼 예약량 제한, 서버 전체 종료 구현; 로컬 4개 구성 각각 59개 검사 통과 |
 | 다중 연결 검증 | 게임 / feature/network-load-validation (예정) | 느린 상대·접속 폭주·끊김·장시간 부하에서 상한·격리·정리 검증 |
 
 이후 최소 플레이 범위, 이동·공격 입력과 상태 동기화를 설계하고 게임 명령을 Room에 연결합니다.

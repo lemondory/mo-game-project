@@ -19,6 +19,10 @@ struct SocketConfig {
     std::size_t frames_per_turn = 32;
     std::chrono::microseconds processing_budget{500};
 };
+// 연결 하나의 논리적 버퍼 상한. 송신 큐·수신 조립기·읽기 청크·출력 사본을 포함한다.
+// 잘못된 설정이나 size_t 합산 overflow는 invalid_argument로 거절한다.
+// 컨테이너 여유 공간·객체·커널 버퍼를 포함하는 실제 메모리 사용량은 아니다.
+[[nodiscard]] std::size_t socket_session_buffer_reservation(const SocketConfig& config);
 struct SocketStats {
     std::uint64_t received_bytes{};
     // 로컬 송신 대기열에 수락된 바이트다. 원격 수신·처리 완료량이 아니다.
