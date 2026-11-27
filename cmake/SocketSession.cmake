@@ -23,9 +23,18 @@ target_link_libraries(mo_socket_session PUBLIC mo::session mo::transport cpp_net
 add_library(mo_socket_host server/net/socket_host.cpp)
 add_library(mo::socket_host ALIAS mo_socket_host)
 target_link_libraries(mo_socket_host PUBLIC mo::socket_session)
+add_executable(network-load-check server/apps/network-load-check/main.cpp)
+target_include_directories(network-load-check PRIVATE server/runtime)
+target_link_libraries(network-load-check PRIVATE mo::socket_host)
 add_executable(socket-session-demo server/apps/socket-session-demo/main.cpp)
 target_link_libraries(socket-session-demo PRIVATE mo::socket_session)
 if(BUILD_TESTING)
+    foreach(scenario isolation burst churn soak)
+        add_test(NAME network_load.${scenario} COMMAND network-load-check
+                 --scenario ${scenario} --duration-ms 1000 --connections 8 --workers 4
+                 --json "${PROJECT_BINARY_DIR}/network-load-${scenario}.json")
+        set_tests_properties(network_load.${scenario} PROPERTIES TIMEOUT 45 LABELS "network_load")
+    endforeach()
     add_executable(socket-host-tests tests/socket_host_tests.cpp)
     target_link_libraries(socket-host-tests PRIVATE mo::socket_host)
     foreach(case exchange connection_limit buffer_limit release shutdown lifecycle callbacks invalid_config multithread churn)

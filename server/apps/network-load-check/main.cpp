@@ -1,0 +1,418 @@
+#include "socket_host.hpp"
+#include "framing.hpp"
+#include "latency_histogram.hpp"
+#include <asio.hpp>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+namespace n = mo::net;
+namespace p = mo::protocol;
+namespace t = mo::transport;
+using asio::ip::tcp;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+struct Options {
+    std::string scenario = "soak";
+    int duration_ms = 1000;
+    int connections = 8;
+    int workers = 4;
+    std::string json_path;
+};
+int number(const std::string& value) {
+    int result{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    require(error == std::errc{} && end == value.data() + value.size(), "invalid integer option");
+    return result;
+}
+Options options(int argc, char** argv) {
+    Options value;
+    for (int i = 1; i < argc; i += 2) {
+        require(i + 1 < argc, "each option requires a value");
+        const std::string key = argv[i], argument = argv[i + 1];
+        if (key == "--scenario") value.scenario = argument;
+        else if (key == "--duration-ms") value.duration_ms = number(argument);
+        else if (key == "--connections") value.connections = number(argument);
+        else if (key == "--workers") value.workers = number(argument);
+        else if (key == "--json") value.json_path = argument;
+        else throw std::runtime_error("unknown option: " + key);
+    }
+    require(value.scenario == "isolation" || value.scenario == "burst" ||
+            value.scenario == "churn" || value.scenario == "soak", "unknown scenario");
+    require(value.duration_ms >= 500 && value.duration_ms <= 600000, "duration must be 500..600000 ms");
+    require(value.connections >= 4 && value.connections <= 256, "connections must be 4..256");
+    require(value.workers >= 1 && value.workers <= 16, "workers must be 1..16");
+    return value;
+}
+template<class T> std::vector<std::byte> wire(const T& message) {
+    std::array<std::byte, p::max_control_packet_bytes> bytes{};
+    p::Writer writer(bytes);
+    std::vector<std::byte> result;
+    require(p::encode_packet(writer, message) && t::write_frame(result, writer.view(), p::max_control_packet_bytes),
+            "encode failed");
+    return result;
+}
+
+enum class Kind { healthy, slow, idle, transient };
+struct Totals {
+    std::uint64_t scheduled{}, skipped{}, sent{}, responses{}, cancelled{}, slow_bytes{}, rotations{};
+    mo::Histogram latency;
+};
+
+// 부하 생성기는 하나의 스레드에서 실행한다. 소켓·출력·미응답 요청 모두 유한하다.
+// 응답과 독립적인 10ms 간격으로 정상 입력을 시도하며 밀린 입력은 skipped에 기록한다.
+struct Peer : std::enable_shared_from_this<Peer> {
+    tcp::socket socket;
+    Kind kind;
+    Totals& totals;
+    t::FrameAssembler frames{p::max_control_packet_bytes, 4096};
+    std::vector<std::byte> output;
+    std::size_t offset{};
+    struct Request { std::uint64_t token; Clock::time_point due; };
+    std::deque<Request> pending;
+    Clock::time_point connected_at = Clock::now(), next{};
+    bool connected = false, ready = false, done = false;
+    p::SessionId id;
+    std::uint64_t sequence{}, responses{};
+
+    Peer(asio::io_context& io, Kind type, Totals& counters) : socket(io), kind(type), totals(counters) {}
+    void connect(tcp::endpoint endpoint) {
+        socket.open(tcp::v4());
+        socket.set_option(tcp::no_delay(true));
+        if (kind == Kind::slow) socket.set_option(asio::socket_base::receive_buffer_size(1024));
+        socket.async_connect(endpoint, [self = shared_from_this()](std::error_code error) {
+            if (self->done) return;
+            if (error) throw std::system_error(error, "load client connect");
+            self->connected = true;
+            self->socket.non_blocking(true);
+            if (self->kind != Kind::idle) self->output = wire(p::Handshake{p::wire_version, 0, 1});
+        });
+    }
+    void close() {
+        if (done) return;
+        done = true;
+        totals.cancelled += pending.size();
+        pending.clear();
+        std::error_code ignored;
+        socket.close(ignored);
+    }
+    void flush() {
+        if (offset == output.size()) return;
+        std::error_code error;
+        const auto bytes = socket.write_some(asio::buffer(output.data() + offset, output.size() - offset), error);
+        offset += bytes;
+        if (kind == Kind::slow && ready) totals.slow_bytes += bytes;
+        if (error != asio::error::would_block && error != asio::error::try_again && error)
+            throw std::system_error(error, "load client write");
+        if (offset == output.size()) { output.clear(); offset = 0; }
+    }
+    void receive() {
+        if (kind == Kind::idle || (kind == Kind::slow && ready)) return;
+        // 한 연결이 부하 생성기의 한 차례를 독점하지 않도록 읽기 횟수도 제한한다.
+        for (int turn = 0; turn < 4; ++turn) {
+            std::array<std::byte, 1024> bytes{};
+            std::error_code error;
+            const auto size = socket.read_some(asio::buffer(bytes), error);
+            if (size) {
+                require(frames.push(std::span(bytes).first(size)), "client framing bound exceeded");
+                std::span<const std::byte> frame;
+                while (frames.next_frame(frame) == t::FrameResult::frame) {
+                    const auto packet = p::decode_packet(frame);
+                    require(packet.has_value(), "invalid server response");
+                    if (const auto* ack = std::get_if<p::HandshakeAck>(&*packet)) {
+                        require(!ready && ack->status == p::HandshakeStatus::accepted && ack->session.valid(), "invalid handshake ACK");
+                        ready = true; id = ack->session; next = Clock::now();
+                    } else if (const auto* pong = std::get_if<p::Pong>(&*packet)) {
+                        require(ready && !pending.empty() && pong->echoed_sent_at_us == pending.front().token,
+                                "lost, duplicate or reordered response");
+                        totals.latency.record(Clock::now() - pending.front().due);
+                        pending.pop_front(); ++responses; ++totals.responses;
+                    } else throw std::runtime_error("unexpected server message");
+                }
+            }
+            if (error == asio::error::would_block || error == asio::error::try_again) return;
+            if (error) throw std::system_error(error, "unexpected peer closure");
+            if (kind == Kind::slow && ready) return;
+        }
+    }
+    void step(bool generate) {
+        if (done) return;
+        require(ready || kind == Kind::idle || Clock::now() - connected_at < 10s, "client handshake deadline");
+        if (!connected) return;
+        flush(); receive();
+        if (!ready || !generate) return;
+        if (kind == Kind::slow) {
+            if (output.empty()) {
+                const auto ping = wire(p::Ping{1});
+                for (int i = 0; i < 256; ++i) output.insert(output.end(), ping.begin(), ping.end());
+            }
+        } else if (Clock::now() >= next) {
+            const auto now = Clock::now();
+            const auto count = static_cast<std::uint64_t>((now - next) / 10ms) + 1;
+            totals.scheduled += count;
+            totals.skipped += count - 1;
+            const auto due = next + 10ms * (count - 1);
+            next += 10ms * count;
+            if (!output.empty() || pending.size() == 128) ++totals.skipped;
+            else {
+                output = wire(p::Ping{++sequence});
+                pending.push_back({sequence, due});
+                ++totals.sent;
+            }
+        }
+        flush();
+    }
+};
+
+struct Server {
+    asio::io_context io;
+    asio::executor_work_guard<asio::io_context::executor_type> guard{io.get_executor()};
+    n::HostConfig config;
+    std::mutex mutex;
+    std::optional<n::HostResult> result;
+    std::uint64_t notifications{}, frames{}, send_blocks{}, invalid_frames{};
+    std::uint64_t slow_frames{}, slow_send_blocks{};
+    std::vector<p::SessionId> slow_ids;
+    bool bounds_ok = true;
+    std::atomic<bool> failed{false};
+    std::unique_ptr<n::SocketHost> host;
+    std::vector<std::jthread> workers;
+
+    explicit Server(const Options& options) {
+        config.max_connections = static_cast<std::size_t>(options.connections);
+        config.socket.transport.send_bytes = 22;
+        config.socket.transport.send_messages = 1;
+        config.socket.session.handshake_timeout = 10s;
+        config.socket.session.idle_timeout = 2h;
+        config.socket.session.send_timeout = 2h;
+        config.max_buffer_bytes = n::socket_session_buffer_reservation(config.socket) * config.max_connections;
+        config.listener.backlog = 512;
+        host = std::make_unique<n::SocketHost>(io.get_executor(), tcp::endpoint{asio::ip::address_v4::loopback(), 0},
+            config, n::HostCallbacks{
+                [this](auto id, auto value) {
+                    std::lock_guard lock(mutex);
+                    frames += value.stats.frames;
+                    send_blocks += value.stats.send_blocks;
+                    invalid_frames += value.reason == mo::session::CloseReason::invalid_packet ? 1 : 0;
+                    bounds_ok &= value.stats.peak_send_bytes <= config.socket.transport.send_bytes &&
+                                 value.stats.peak_receive_bytes <= config.socket.receive_buffer_bytes;
+                    for (auto slow : slow_ids) if (id == slow) {
+                        slow_frames += value.stats.frames;
+                        slow_send_blocks += value.stats.send_blocks;
+                    }
+                },
+                [this](auto value) { std::lock_guard lock(mutex); result = value; ++notifications; }});
+        host->start();
+        try {
+            for (int i = 0; i < options.workers; ++i) workers.emplace_back([this] {
+                try { io.run(); } catch (...) { failed = true; }
+            });
+        } catch (...) {
+            io.stop(); workers.clear(); throw;
+        }
+    }
+    ~Server() { host->close(); io.stop(); workers.clear(); }
+    bool closed() { std::lock_guard lock(mutex); return result.has_value(); }
+    void check_bounds() {
+        require(!failed, "server executor threw");
+        const auto stats = host->stats();
+        require(stats.active <= config.max_connections && stats.peak_active <= config.max_connections &&
+                stats.reserved_buffer_bytes <= config.max_buffer_bytes &&
+                stats.peak_reserved_buffer_bytes <= config.max_buffer_bytes, "host admission bound exceeded");
+    }
+    void finish() {
+        host->close();
+        const auto deadline = Clock::now() + 10s;
+        while (!closed() && Clock::now() < deadline) { check_bounds(); std::this_thread::sleep_for(1ms); }
+        require(closed(), "host shutdown deadline");
+        guard.reset();
+        workers.clear();
+        require(notifications == 1 && result->reason == n::HostCloseReason::local &&
+                result->stats.accepted == result->stats.closed && result->stats.active == 0 &&
+                result->stats.reserved_buffer_bytes == 0 && bounds_ok, "host cleanup/accounting failed");
+    }
+};
+
+std::string run(const Options& opt) {
+    Server server(opt);
+    asio::io_context clients;
+    Totals totals;
+    using Group = std::vector<std::shared_ptr<Peer>>;
+    Group healthy, load;
+    const auto add = [&](Group& group, Kind kind) {
+        auto peer = std::make_shared<Peer>(clients, kind, totals);
+        peer->connect(server.host->local_endpoint());
+        group.push_back(peer);
+    };
+    const auto step = [&](bool generate = true) {
+        if (clients.stopped()) clients.restart();
+        clients.poll();
+        for (auto& peer : healthy) peer->step(generate);
+        for (auto& peer : load) peer->step(generate);
+        server.check_bounds();
+        std::this_thread::sleep_for(1ms);
+    };
+    const auto until = [&](auto predicate, bool generate = true) {
+        const auto deadline = Clock::now() + 10s;
+        while (!predicate() && Clock::now() < deadline) step(generate);
+        require(predicate(), "load phase deadline");
+    };
+    const auto ready = [](const Group& group) {
+        for (const auto& peer : group) if (!peer->ready) return false;
+        return true;
+    };
+    const int stable_count = opt.scenario == "soak" ? opt.connections : opt.connections / 2;
+    for (int i = 0; i < stable_count; ++i) add(healthy, Kind::healthy);
+    until([&] { return ready(healthy); });
+    if (opt.scenario == "isolation") {
+        for (int i = stable_count; i < opt.connections; ++i) add(load, Kind::slow);
+        until([&] { return ready(load); }, false);
+        std::lock_guard lock(server.mutex);
+        for (const auto& peer : load) server.slow_ids.push_back(peer->id);
+    } else if (opt.scenario == "burst") {
+        for (int i = stable_count; i < opt.connections; ++i) add(load, Kind::idle);
+        until([&] { return server.host->stats().active == static_cast<std::size_t>(opt.connections); });
+        // 더 많은 접속을 동시에 시작한다. client connect는 비동기이며 전체 기한이 있다.
+        for (int i = 0; i < opt.connections * 2; ++i) add(load, Kind::transient);
+    } else if (opt.scenario == "churn") {
+        for (int i = stable_count; i < opt.connections; ++i) add(load, Kind::transient);
+    }
+    std::uint64_t pressure_responses = 0;
+    std::vector<std::uint64_t> before_pressure;
+    for (auto& peer : healthy) {
+        pressure_responses += peer->responses;
+        before_pressure.push_back(peer->responses);
+    }
+    const auto started = Clock::now();
+    const auto end = started + std::chrono::milliseconds(opt.duration_ms);
+    bool burst_released = false;
+    std::uint64_t partial_closes = 0;
+    while (Clock::now() < end) {
+        step();
+        if (opt.scenario == "burst" && !burst_released && Clock::now() - started >= 200ms) {
+            require(server.host->stats().accepted == static_cast<std::uint64_t>(opt.connections), "burst bypassed admission limit");
+            bool connected_in_backlog = false;
+            for (auto& peer : load) if (peer->kind == Kind::transient) {
+                require(!peer->ready, "backlogged peer received premature approval");
+                connected_in_backlog |= peer->connected;
+            }
+            require(connected_in_backlog, "burst did not reach TCP backlog");
+            for (auto& peer : load) if (peer->kind == Kind::idle) peer->close();
+            burst_released = true;
+        }
+        for (auto& peer : load) {
+            if (peer->kind != Kind::transient || peer->done || !peer->responses || !peer->pending.empty()) continue;
+            // 절반은 불완전 프레임을 보내고 송신을 끝낸다. 실제 서버 종료 사유도 검사한다.
+            if ((totals.rotations % 2) == 0) {
+                const std::array<std::byte, 1> fragment{std::byte{18}};
+                std::error_code error;
+                const auto bytes = peer->socket.write_some(asio::buffer(fragment), error);
+                if (!error && bytes == 1) {
+                    peer->socket.shutdown(tcp::socket::shutdown_send, error);
+                    if (!error) ++partial_closes;
+                }
+            }
+            peer->close(); ++totals.rotations;
+            if (opt.scenario != "burst") {
+                auto next = std::make_shared<Peer>(clients, Kind::transient, totals);
+                next->connect(server.host->local_endpoint());
+                peer = std::move(next);
+            }
+        }
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    std::uint64_t healthy_responses = 0;
+    for (std::size_t i = 0; i < healthy.size(); ++i) {
+        require(healthy[i]->responses > before_pressure[i], "healthy client made no progress under pressure");
+        healthy_responses += healthy[i]->responses;
+    }
+    require(healthy_responses > pressure_responses, "healthy clients stalled under pressure");
+    if (opt.scenario == "burst") {
+        require(burst_released, "burst release phase missing");
+        // 최종 배치까지 handshake와 응답을 받고 닫는다.
+        until([&] {
+            bool all = true;
+            for (auto& peer : load) if (!peer->done) {
+                if (peer->responses && peer->pending.empty()) { peer->close(); ++totals.rotations; }
+                else all = false;
+            }
+            return all;
+        });
+        require(totals.rotations == static_cast<std::uint64_t>(opt.connections * 2), "burst clients did not recover");
+    } else if (opt.scenario == "churn") {
+        require(totals.rotations >= static_cast<std::uint64_t>(opt.connections), "churn did not exercise reconnects");
+    }
+    // 정상 요청을 모두 회수한 뒤 종료해 누락 응답을 취소로 가리지 않는다.
+    until([&] {
+        for (auto& peer : healthy) if (!peer->pending.empty() || !peer->output.empty()) return false;
+        for (auto& peer : load) if (peer->kind == Kind::transient && !peer->done &&
+                                  (!peer->pending.empty() || !peer->output.empty() || !peer->ready)) return false;
+        return true;
+    }, false);
+    for (auto& peer : healthy) peer->close();
+    for (auto& peer : load) peer->close();
+    if (clients.stopped()) clients.restart();
+    clients.run();
+    server.finish();
+    require(totals.scheduled == totals.sent + totals.skipped && totals.sent == totals.responses && totals.cancelled == 0,
+            "request accounting mismatch");
+    if (opt.scenario == "isolation")
+        require(totals.slow_bytes > 0 && server.slow_frames > 1 && server.slow_send_blocks > 0,
+                "slow reader traffic/backpressure not exercised");
+    if (opt.scenario == "churn")
+        require(partial_closes > 0 && server.invalid_frames > 0, "partial disconnect not observed");
+    const auto& stats = server.result->stats;
+    std::ostringstream json;
+    json << "{\n  \"scenario\": \"" << opt.scenario << "\",\n  \"passed\": true,"
+         << "\n  \"duration_ms\": " << elapsed_ms << ",\n  \"connections_limit\": " << opt.connections
+         << ",\n  \"workers\": " << opt.workers << ",\n  \"accepted\": " << stats.accepted
+         << ",\n  \"closed\": " << stats.closed << ",\n  \"peak_active\": " << stats.peak_active
+         << ",\n  \"buffer_budget_bytes\": " << server.config.max_buffer_bytes
+         << ",\n  \"peak_reserved_buffer_bytes\": " << stats.peak_reserved_buffer_bytes
+         << ",\n  \"final_active\": " << stats.active << ",\n  \"final_reserved_buffer_bytes\": " << stats.reserved_buffer_bytes
+         << ",\n  \"accept_pauses\": " << stats.accept_pauses << ",\n  \"scheduled\": " << totals.scheduled
+         << ",\n  \"skipped\": " << totals.skipped << ",\n  \"sent\": " << totals.sent
+         << ",\n  \"responses\": " << totals.responses << ",\n  \"healthy_responses_under_pressure\": " << healthy_responses - pressure_responses
+         << ",\n  \"cancelled\": " << totals.cancelled << ",\n  \"rotations\": " << totals.rotations
+         << ",\n  \"invalid_frame_closes\": " << server.invalid_frames
+         << ",\n  \"slow_written_bytes\": " << totals.slow_bytes << ",\n  \"slow_server_frames\": " << server.slow_frames
+         << ",\n  \"slow_send_blocks\": " << server.slow_send_blocks
+         << ",\n  \"response_latency_p50_us\": " << totals.latency.percentile_us(50)
+         << ",\n  \"response_latency_p99_us\": " << totals.latency.percentile_us(99)
+         << ",\n  \"response_latency_max_us\": " << totals.latency.max_us()
+         << ",\n  \"latency_overflows\": " << totals.latency.overflows() << "\n}\n";
+    return json.str();
+}
+} // 익명 네임스페이스 끝
+
+int main(int argc, char** argv) {
+    try {
+        const auto config = options(argc, argv);
+        const auto result = run(config);
+        if (!config.json_path.empty()) {
+            std::ofstream file(config.json_path);
+            file << result;
+            file.close();
+            require(static_cast<bool>(file), "failed to write JSON report");
+        }
+        std::cout << result;
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

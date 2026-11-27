@@ -85,6 +85,7 @@ jobs:
           name: socket-${{ matrix.os }}-${{ matrix.config }}-${{ matrix.sanitizer }}
           path: |
             out/socket-ci/ctest.log
+            out/socket-ci/network-load-*.json
             out/socket-ci/Testing/Temporary/LastTest.log
             out/socket-ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore
