@@ -2,6 +2,7 @@
 #include "framing.hpp"
 #include "latency_histogram.hpp"
 #include <asio.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -34,6 +35,7 @@ struct Options {
     int duration_ms = 1000;
     int connections = 8;
     int workers = 4;
+    int snapshot_entities = 0;
     std::string json_path;
 };
 int number(const std::string& value) {
@@ -51,6 +53,7 @@ Options options(int argc, char** argv) {
         else if (key == "--duration-ms") value.duration_ms = number(argument);
         else if (key == "--connections") value.connections = number(argument);
         else if (key == "--workers") value.workers = number(argument);
+        else if (key == "--snapshot-entities") value.snapshot_entities = number(argument);
         else if (key == "--json") value.json_path = argument;
         else throw std::runtime_error("unknown option: " + key);
     }
@@ -59,6 +62,7 @@ Options options(int argc, char** argv) {
     require(value.duration_ms >= 500 && value.duration_ms <= 600000, "duration must be 500..600000 ms");
     require(value.connections >= 4 && value.connections <= 256, "connections must be 4..256");
     require(value.workers >= 1 && value.workers <= 16, "workers must be 1..16");
+    require(value.snapshot_entities >= 0 && value.snapshot_entities <= 256, "snapshot entities must be 0..256");
     return value;
 }
 template<class T> std::vector<std::byte> wire(const T& message) {
@@ -74,6 +78,7 @@ enum class Kind { healthy, slow, idle, transient };
 struct Totals {
     std::uint64_t scheduled{}, skipped{}, sent{}, responses{}, cancelled{}, slow_bytes{}, rotations{};
     std::uint64_t connects_started{}, connects_completed{}, handshakes{};
+    std::size_t snapshot_packet_bytes{};
     mo::Histogram latency;
     // 접속 시작 → 연결 완료, 연결 완료 → 승인 ACK 수신. 운영체제별 접속 비용을 구분해 보기 위한 값이다.
     mo::Histogram connect_latency, handshake_latency;
@@ -95,7 +100,8 @@ struct Peer : std::enable_shared_from_this<Peer> {
     tcp::socket socket;
     Kind kind;
     Totals& totals;
-    t::FrameAssembler frames{p::max_control_packet_bytes, 4096};
+    const std::uint32_t snapshot_entities;
+    t::FrameAssembler frames;
     std::vector<std::byte> output;
     std::size_t offset{};
     struct Request { std::uint64_t token; Clock::time_point due; };
@@ -105,7 +111,17 @@ struct Peer : std::enable_shared_from_this<Peer> {
     p::SessionId id;
     std::uint64_t sequence{}, responses{};
 
-    Peer(asio::io_context& io, Kind type, Totals& counters) : socket(io), kind(type), totals(counters) {}
+    Peer(asio::io_context& io, Kind type, Totals& counters, int entities)
+        : socket(io), kind(type), totals(counters), snapshot_entities(static_cast<std::uint32_t>(entities)),
+          frames(entities ? p::max_snapshot_packet_bytes : p::max_control_packet_bytes, 32768) {}
+    std::vector<std::byte> request(std::uint64_t token) const {
+        return snapshot_entities ? wire(p::SnapshotProbe{token, snapshot_entities}) : wire(p::Ping{token});
+    }
+    void response(std::uint64_t token) {
+        require(ready && !pending.empty() && token == pending.front().token, "lost, duplicate or reordered response");
+        totals.latency.record(Clock::now() - pending.front().due);
+        pending.pop_front(); ++responses; ++totals.responses;
+    }
     void connect(tcp::endpoint endpoint) {
         socket.open(tcp::v4());
         socket.set_option(tcp::no_delay(true));
@@ -159,10 +175,19 @@ struct Peer : std::enable_shared_from_this<Peer> {
                         ++totals.handshakes;
                         totals.handshake_latency.record(next - connected_at);
                     } else if (const auto* pong = std::get_if<p::Pong>(&*packet)) {
-                        require(ready && !pending.empty() && pong->echoed_sent_at_us == pending.front().token,
-                                "lost, duplicate or reordered response");
-                        totals.latency.record(Clock::now() - pending.front().due);
-                        pending.pop_front(); ++responses; ++totals.responses;
+                        require(!snapshot_entities, "Pong received in snapshot mode");
+                        response(pong->echoed_sent_at_us);
+                    } else if (const auto* snapshot = std::get_if<p::StateSnapshot>(&*packet)) {
+                        require(snapshot_entities && snapshot->entities.size() == snapshot_entities &&
+                                snapshot->server_tick == snapshot->processed_input_seq, "invalid snapshot metadata");
+                        for (std::size_t i = 0; i < snapshot->entities.size(); ++i) {
+                            const auto coordinate = static_cast<std::int32_t>(i);
+                            const p::EntityState expected{p::EntityId{i + 1}, coordinate * 100 - 10000,
+                                -coordinate * 50, coordinate % 3 * 10, 100, p::ActorState::idle};
+                            require(snapshot->entities[i] == expected, "snapshot content mismatch");
+                        }
+                        totals.snapshot_packet_bytes = std::max(totals.snapshot_packet_bytes, frame.size());
+                        response(snapshot->processed_input_seq);
                     } else throw std::runtime_error("unexpected server message");
                 }
             }
@@ -185,7 +210,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
         if (kind == Kind::transient && responses) return;
         if (kind == Kind::slow) {
             if (output.empty()) {
-                const auto ping = wire(p::Ping{1});
+                const auto ping = request(1);
                 for (int i = 0; i < 256; ++i) output.insert(output.end(), ping.begin(), ping.end());
             }
         } else if (Clock::now() >= next) {
@@ -197,7 +222,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
             next += 10ms * count;
             if (!output.empty() || pending.size() == 128) ++totals.skipped;
             else {
-                output = wire(p::Ping{++sequence});
+                output = request(++sequence);
                 pending.push_back({sequence, due});
                 ++totals.sent;
             }
@@ -222,7 +247,9 @@ struct Server {
 
     explicit Server(const Options& options) {
         config.max_connections = static_cast<std::size_t>(options.connections);
-        config.socket.transport.send_bytes = 22;
+        config.socket.session.enable_snapshot_probe = options.snapshot_entities != 0;
+        if (options.snapshot_entities) config.socket.receive_buffer_bytes = 32768;
+        config.socket.transport.send_bytes = mo::session::packet_capacity(config.socket.session) + t::length_prefix_bytes;
         config.socket.transport.send_messages = 1;
         config.socket.session.handshake_timeout = 10s;
         config.socket.session.idle_timeout = 2h;
@@ -282,7 +309,7 @@ std::string run(const Options& opt) {
     using Group = std::vector<std::shared_ptr<Peer>>;
     Group healthy, load;
     const auto add = [&](Group& group, Kind kind) {
-        auto peer = std::make_shared<Peer>(clients, kind, totals);
+        auto peer = std::make_shared<Peer>(clients, kind, totals, opt.snapshot_entities);
         peer->connect(server.host->local_endpoint());
         group.push_back(peer);
     };
@@ -356,7 +383,7 @@ std::string run(const Options& opt) {
             }
             peer->close(); ++totals.rotations;
             if (opt.scenario != "burst") {
-                auto next = std::make_shared<Peer>(clients, Kind::transient, totals);
+                auto next = std::make_shared<Peer>(clients, Kind::transient, totals, opt.snapshot_entities);
                 next->connect(server.host->local_endpoint());
                 peer = std::move(next);
             }
@@ -408,6 +435,8 @@ std::string run(const Options& opt) {
     const auto& stats = server.result->stats;
     std::ostringstream json;
     json << "{\n  \"scenario\": \"" << opt.scenario << "\",\n  \"passed\": true,"
+         << "\n  \"wire_version\": " << p::wire_version << ",\n  \"snapshot_entities\": " << opt.snapshot_entities << ","
+         << "\n  \"snapshot_packet_bytes\": " << totals.snapshot_packet_bytes << ","
          << "\n  \"duration_ms\": " << elapsed_ms << ",\n  \"connections_limit\": " << opt.connections
          << ",\n  \"workers\": " << opt.workers << ",\n  \"accepted\": " << stats.accepted
          << ",\n  \"closed\": " << stats.closed << ",\n  \"peak_active\": " << stats.peak_active

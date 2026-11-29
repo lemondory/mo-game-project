@@ -1,0 +1,48 @@
+name: Prepare pinned Protobuf
+description: Build matching protoc and C++ runtime from the dependency manifest
+inputs:
+  config:
+    description: Match the application's Debug or Release configuration, including MSVC runtime
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        python - <<'PY'
+        import json, os
+        from pathlib import Path
+        dep = json.loads(Path('cmake/protobuf-dependency.json').read_text())
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            for key in ('repository', 'commit'):
+                output.write(f'{key}={dep[key]}\n')
+                output.write(f'abseil-{key}={dep["abseil"][key]}\n')
+        PY
+    - uses: actions/checkout@v4
+      with:
+        repository: ${{ steps.pin.outputs.repository }}
+        ref: ${{ steps.pin.outputs.commit }}
+        path: third-party/protobuf
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: ${{ steps.pin.outputs.abseil-repository }}
+        ref: ${{ steps.pin.outputs.abseil-commit }}
+        path: third-party/abseil
+        persist-credentials: false
+    - name: Build dependency
+      shell: bash
+      env:
+        BUILD_CONFIG: ${{ inputs.config }}
+      run: |
+        cmake -S third-party/protobuf -B out/protobuf-build \
+          -DCMAKE_BUILD_TYPE="$BUILD_CONFIG" -DCMAKE_CXX_STANDARD=20 \
+          -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/out/protobuf-install" \
+          -Dprotobuf_BUILD_TESTS=OFF -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+          -Dprotobuf_MSVC_STATIC_RUNTIME=OFF -Dprotobuf_WITH_ZLIB=OFF \
+          -DABSL_PROPAGATE_CXX_STD=ON -Dprotobuf_FORCE_FETCH_DEPENDENCIES=ON \
+          -DFETCHCONTENT_SOURCE_DIR_ABSL="$GITHUB_WORKSPACE/third-party/abseil"
+        cmake --build out/protobuf-build --config "$BUILD_CONFIG" --parallel 2
+        cmake --install out/protobuf-build --config "$BUILD_CONFIG"
+        echo "CMAKE_PREFIX_PATH=$GITHUB_WORKSPACE/out/protobuf-install" >> "$GITHUB_ENV"

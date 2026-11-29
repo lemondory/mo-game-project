@@ -12,7 +12,7 @@
 namespace mo::net {
 
 std::size_t socket_session_buffer_reservation(const SocketConfig& config) {
-    constexpr auto one_frame = protocol::max_control_packet_bytes + transport::length_prefix_bytes;
+    const auto one_frame = session::packet_capacity(config.session) + transport::length_prefix_bytes;
     if (!config.transport.receive_chunk || !config.transport.send_messages ||
         config.receive_buffer_bytes < one_frame ||
         config.transport.receive_chunk > config.receive_buffer_bytes - one_frame ||
@@ -23,7 +23,7 @@ std::size_t socket_session_buffer_reservation(const SocketConfig& config) {
     const session::Session validated(config.session, protocol::SessionId{1}, 1, session::Clock::now());
     std::size_t bytes = 0;
     for (const auto part : {config.transport.send_bytes, config.receive_buffer_bytes,
-                           config.transport.receive_chunk, protocol::max_control_packet_bytes, one_frame}) {
+                           config.transport.receive_chunk, session::packet_capacity(config.session), one_frame}) {
         if (part > std::numeric_limits<std::size_t>::max() - bytes)
             throw std::invalid_argument("socket session buffer reservation overflow");
         bytes += part;
@@ -53,9 +53,9 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
          std::uint64_t generation, OnClosed closed)
         : serial(std::move(executor)), config(settings),
           core(config.session, id, generation, session::Clock::now()),
-          frames(protocol::max_control_packet_bytes, config.receive_buffer_bytes),
+          frames(session::packet_capacity(config.session), config.receive_buffer_bytes),
           timer(serial), on_closed(std::move(closed)) {
-        constexpr auto one_frame = protocol::max_control_packet_bytes + transport::length_prefix_bytes;
+        const auto one_frame = session::packet_capacity(config.session) + transport::length_prefix_bytes;
         (void)socket_session_buffer_reservation(config);
         if (!on_closed) throw std::invalid_argument("socket session close callback required");
         output.reserve(one_frame);
@@ -95,7 +95,7 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
         const auto pending = core.output();
         if (!pending) return true;
         output.clear();
-        if (!transport::write_frame(output, pending->bytes, protocol::max_control_packet_bytes))
+        if (!transport::write_frame(output, pending->bytes, session::packet_capacity(config.session)))
             throw std::logic_error("session output exceeded frame contract");
         const auto result = connection->send(output);
         auto mapped = session::SendResult::failed;

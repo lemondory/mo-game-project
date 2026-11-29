@@ -77,7 +77,7 @@ int main() {
                     return true;
                 }, [&](auto) { finish(); }, {}});
             client->start();
-            std::cout << "Real localhost sockets: Handshake(version=1, build=7)\n";
+            std::cout << "Real localhost sockets: Handshake(version=2, build=7)\n";
             if (client->send(wire(p::Handshake{p::wire_version, 0, 7})) != cpp_network::SendResult::accepted)
                 throw std::runtime_error("handshake blocked");
         });

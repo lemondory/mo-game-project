@@ -2,7 +2,7 @@
 
 #include "packet.hpp"
 
-#include <array>
+#include <vector>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -30,7 +30,12 @@ struct Config {
     Clock::duration idle_timeout{std::chrono::seconds(30)};
     Clock::duration send_timeout{std::chrono::seconds(5)};
     Clock::duration close_timeout{std::chrono::seconds(2)};
+    bool enable_snapshot_probe{false}; // 로컬 네트워크 검사 전용. 실제 게임 상태가 아니다.
 };
+
+inline std::size_t packet_capacity(const Config& config) {
+    return config.enable_snapshot_probe ? protocol::max_snapshot_packet_bytes : protocol::max_control_packet_bytes;
+}
 
 struct OutputToken {
     std::uint64_t generation{};
@@ -99,7 +104,7 @@ private:
     State state_{State::await_handshake};
     CloseReason reason_{CloseReason::none};
     CloseMode close_mode_{CloseMode::none};
-    std::array<std::byte, protocol::max_control_packet_bytes> output_bytes_{};
+    std::vector<std::byte> output_bytes_;
     std::size_t output_size_{};
     std::uint64_t output_operation_{};
     std::uint64_t timer_revision_{};

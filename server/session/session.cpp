@@ -7,7 +7,7 @@ namespace mo::session {
 
 Session::Session(Config config, protocol::SessionId id, std::uint64_t generation, Time start)
     : config_(config), id_(id), generation_(generation), start_(start), last_now_(start),
-      state_deadline_(start) {
+      state_deadline_(start), output_bytes_(packet_capacity(config)) {
     const auto valid_duration = [](Clock::duration d) {
         return d > Clock::duration::zero() && d <= std::chrono::hours(24);
     };
@@ -21,7 +21,7 @@ Session::Session(Config config, protocol::SessionId id, std::uint64_t generation
 }
 
 void Session::throw_packet_size_error() {
-    throw std::logic_error("Control packet no longer fits the bounded session output");
+    throw std::logic_error("Packet no longer fits the bounded session output");
 }
 
 bool Session::can_receive() const {
@@ -119,14 +119,26 @@ InputResult Session::on_frame(std::uint64_t generation, std::span<const std::byt
             reschedule();
         }
     } else {
-        const auto* ping = std::get_if<protocol::Ping>(&*packet);
-        if (!ping) {
-            finish(CloseReason::unexpected_message, CloseMode::abort);
-        } else {
+        if (const auto* ping = std::get_if<protocol::Ping>(&*packet)) {
             state_deadline_ = now + config_.idle_timeout;
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - start_).count();
             queue(protocol::Pong{ping->sent_at_us, static_cast<std::uint64_t>(elapsed)}, now);
             reschedule();
+        } else if (const auto* probe = std::get_if<protocol::SnapshotProbe>(&*packet);
+                   probe && config_.enable_snapshot_probe) {
+            // 합성 데이터로 전송 비용만 검사한다. tick/입력 처리와 연결하지 않는다.
+            protocol::StateSnapshot snapshot{probe->request_id, probe->request_id, {}};
+            snapshot.entities.reserve(probe->entity_count);
+            for (std::uint32_t i = 0; i < probe->entity_count; ++i) {
+                const auto coordinate = static_cast<std::int32_t>(i);
+                snapshot.entities.push_back({protocol::EntityId{i + 1}, coordinate * 100 - 10000,
+                    -coordinate * 50, coordinate % 3 * 10, 100, protocol::ActorState::idle});
+            }
+            state_deadline_ = now + config_.idle_timeout;
+            queue(snapshot, now);
+            reschedule();
+        } else {
+            finish(CloseReason::unexpected_message, CloseMode::abort);
         }
     }
     return InputResult::processed;

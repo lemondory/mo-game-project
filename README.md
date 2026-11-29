@@ -13,7 +13,7 @@
   구현됨       구현됨        구현됨          구현됨           이후 연동       기반 구현됨
 ```
 
-메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 다중 연결 호스트의 선행 커밋을 포함하고 부하·장애 검증 실행기를 추가합니다. 호스트와 부하 검증 기능은 아직 로컬 작업 브랜치에 있습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
+메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 다중 연결 호스트·부하 검증의 선행 커밋을 포함하고 Protobuf 패킷과 합성 스냅샷의 TCP 검사를 추가합니다. 이 기능들은 아직 로컬 작업 브랜치에 있습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
 
 네트워크 송수신은 별도 저장소인 [cpp-network](https://github.com/lemondory/cpp-network)에서 standalone Asio 기반으로 개발합니다. 바이트 송수신·대기량 제한·즉시 종료를 담당하며, 이 저장소의 `server/net/`이 그 위에 게임 세션을 연결합니다. [cpp-db](https://github.com/lemondory/cpp-db)는 드라이버 선택 전의 프로젝트 구조만 준비했습니다.
 
@@ -93,7 +93,7 @@ flowchart LR
 
 ## 현재 구현 범위
 
-기본 빌드는 C++20·CMake·표준 스레드 라이브러리만 사용하며 외부 런타임 의존성이 없습니다. 실제 소켓 연결은 선택 빌드이며 cpp-network와 standalone Asio를 고정 커밋으로 사용합니다.
+기본 빌드는 C++20·CMake·표준 스레드 라이브러리와 Protobuf 34.0 C++ 생성기·런타임을 사용합니다. 실제 소켓 연결은 선택 빌드이며 cpp-network와 standalone Asio를 고정 커밋으로 사용합니다.
 
 **[Room runtime](server/runtime/room_runtime.cpp)** — transport·DB·게임 규칙에 독립적인 실행 기반입니다.
 
@@ -114,9 +114,9 @@ flowchart LR
 
 **[프로토콜](shared/protocol/)과 [transport](shared/transport/)** — 서로 의존하지 않는 두 라이브러리로 나눴습니다. 프로토콜은 메시지를 바이트로 바꾸는 일만 하고 소켓을 모릅니다. transport는 연결과 프레임 경계만 다루고 메시지 의미를 모릅니다. 그래서 전송 라이브러리를 바꿔도 메시지 정의는 그대로고, 부하 봇은 이 둘만 링크해 서버 코드 없이 붙습니다.
 
-- **경계 검사:** 모든 읽기가 남은 길이를 확인합니다. 잘린 프레임은 첫 번째 짧은 필드에서 실패하고, 남은 바이트가 있는 프레임도 거절합니다. 보낸 쪽과 받는 쪽이 메시지를 다르게 알고 있다는 뜻이기 때문입니다.
-- **필드 목록 한 벌:** 메시지마다 필드를 한 곳에만 선언하고, 쓰기와 읽기가 같은 목록을 순회합니다. 인코딩과 디코딩을 따로 쓰면 한쪽만 고쳐도 컴파일이 통과하고 런타임에 어긋나는데, 그 경우를 없앱니다.
-- **enum 거절:** 전송된 enum은 상대가 보낸 정수입니다. 선언하지 않은 값을 캐스팅하면 이후 모든 분기가 예측 불가가 되므로, 유효 값 목록에 없으면 프레임을 거절합니다. 목록을 빠뜨리면 컴파일되지 않습니다.
+- **경계 검사:** 길이 접두사와 메시지 ID를 검사한 뒤 Protobuf를 파싱합니다. 잘린 필드·누락된 필수 값·크기 및 재귀 깊이 초과를 거절합니다. 알 수 없는 Protobuf 필드는 제한 안에서 허용합니다.
+- **공통 스키마:** `shared/protocol/schema/game.proto`에서 C++ 직렬화 코드를 생성합니다. 엔진 독립 DTO와 생성 타입의 변환은 `packet.cpp`에 두고 상호 운용 검사로 검증합니다.
+- **enum 거절:** 생성된 enum 검증과 애플리케이션의 허용 범위를 함께 확인하고, 정의하지 않은 상태를 거절합니다.
 - **소수를 보내지 않음:** 위치·각도는 정수로 양자화해 보냅니다. NaN은 모든 비교가 거짓이라 범위 검증을 그냥 통과하고, 부동소수 연산 차이로 서버 판정과 클라이언트 예측이 갈릴 수 있습니다.
 - **강타입 식별자:** 세션·엔티티·파티 id가 모두 64비트 정수라, 하나를 다른 자리에 넘기면 컴파일은 통과하고 오동작합니다. 타입을 나눠 컴파일 에러로 만듭니다.
 - **고정 리틀엔디안:** 구조체를 그대로 복사하지 않습니다. 패딩과 호스트 바이트 순서가 전송 형식에 새어 들어가면 다른 기기에서 다르게 읽힙니다.
@@ -268,6 +268,7 @@ mo-game-project/
 macOS에서 C++20을 지원하는 Apple Clang과 CMake 3.25 이상을 설치한 뒤 실행합니다.
 
 ```sh
+# 먼저 아래 Protobuf 준비 절차로 같은 버전의 생성기와 런타임을 설치합니다.
 cmake --preset macos-debug
 cmake --build --preset macos-debug
 ctest --preset macos-debug
@@ -301,6 +302,32 @@ cmake --build --preset macos-release
 ```
 
 `--placement`를 `shared`와 `fixed`로 바꿔 실행하면 위 비교 결과를 재현할 수 있습니다.
+
+### Protobuf 준비 (기본 빌드에도 필요)
+
+[의존성 manifest](cmake/protobuf-dependency.json)에 Protobuf 34.0과 Abseil 커밋을 고정했습니다. 이미 설치한 패키지는 `protoc --version`이 `libprotoc 34.0`, CMake 패키지 버전이 `34.0.0`이어야 합니다. CMake는 생성기와 런타임의 버전이 다르면 구성을 거절하고, 자동 다운로드하지 않습니다. 새 버전 도입 시 manifest·생성기·런타임을 함께 변경합니다.
+
+패키지가 없다면 저장소 루트에서 아래처럼 별도 경로에 준비합니다. 기존 소스 디렉터리가 있으면 덮어쓰지 말고 커밋을 확인합니다. Windows는 Debug와 Release마다 별도 설치 경로를 쓰고 `--config`를 맞춥니다. 아래는 macOS/Linux의 Debug 예시입니다.
+
+```sh
+pb_rev() { python3 -c 'import json,sys; d=json.load(open("cmake/protobuf-dependency.json")); print(d["commit"] if sys.argv[1]=="protobuf" else d["abseil"]["commit"])' "$1"; }
+git clone https://github.com/protocolbuffers/protobuf.git third-party/protobuf
+git -C third-party/protobuf checkout "$(pb_rev protobuf)"
+git clone https://github.com/abseil/abseil-cpp.git third-party/abseil
+git -C third-party/abseil checkout "$(pb_rev abseil)"
+cmake -S third-party/protobuf -B out/protobuf-build \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=20 \
+  -DCMAKE_INSTALL_PREFIX="$PWD/out/protobuf-install" \
+  -Dprotobuf_BUILD_TESTS=OFF -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+  -Dprotobuf_MSVC_STATIC_RUNTIME=OFF -Dprotobuf_WITH_ZLIB=OFF \
+  -DABSL_PROPAGATE_CXX_STD=ON -Dprotobuf_FORCE_FETCH_DEPENDENCIES=ON \
+  -DFETCHCONTENT_SOURCE_DIR_ABSL="$PWD/third-party/abseil"
+cmake --build out/protobuf-build --config Debug --parallel 4
+cmake --install out/protobuf-build --config Debug
+cmake --preset macos-debug -DCMAKE_PREFIX_PATH="$PWD/out/protobuf-install"
+```
+
+`protobuf_FORCE_FETCH_DEPENDENCIES`는 시스템 Abseil 대신 지정한 소스를 사용하기 위한 옵션이며, `FETCHCONTENT_SOURCE_DIR_ABSL`로 이미 받은 소스를 전달합니다. CI의 [공통 준비 단계](.github/actions/setup-protobuf/action.yml)도 같은 커밋과 옵션을 사용합니다. 생성 파일 `game.pb.cc/.h`는 빌드 디렉터리에만 생성합니다. 게임 코드와 생성된 코드는 sanitizer 대상이지만, 미리 빌드한 Protobuf·Abseil 내부는 이 검사에서 계측하지 않습니다.
 
 ### 소켓 세션 통합 빌드 (선택)
 
@@ -355,6 +382,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | 소켓 세션·종료 이벤트 연결 | 게임 / [PR #2](https://github.com/lemondory/mo-game-project/pull/2), [PR #3](https://github.com/lemondory/mo-game-project/pull/3) | develop 통합, 원격 8개 구성 각각 49개 검사 통과 |
 | 다중 연결 관리 | 게임 / feature/network-host | 세션 등록·해제, 연결 수·전체 버퍼 예약량 제한, 서버 전체 종료 구현; 로컬 4개 구성 각각 59개 검사 통과 |
 | 다중 연결 검증 | 게임 / feature/network-load-validation | 부하 실행기와 CI 검사 4개 구현; 로컬 4개 구성 각각 63개 검사 통과 |
+| Protobuf 네트워크 검사 | 게임 / feature/protobuf-network | v2 패킷·합성 snapshot·개수/크기 제한·TCP 부하 검사 구현, 검증 결과는 아래 참조 |
 | 호스트 정상 종료 | 게임 / feature/network-graceful-shutdown (예정) | 서버 전체 drain과 공통 종료 기한 보완 |
 | 접속·입력 속도 제한 | 게임 / feature/network-rate-limits (예정) | 요청량에 따른 CPU 점유 제한 정책과 검증 |
 
@@ -362,7 +390,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 
 ### 다중 연결 부하 검증
 
-[network-load-check](server/apps/network-load-check/main.cpp)는 localhost에 실제 호스트와 클라이언트를 띄웁니다. 소켓 선택 빌드에 포함되며, 기존 CI에도 1초짜리 검사 네 개가 추가됩니다. CTest는 빌드 디렉터리에 `network-load-<시나리오>.json`을 남기고 소켓 CI는 이를 산출물로 보관합니다.
+[network-load-check](server/apps/network-load-check/main.cpp)는 localhost에 실제 호스트와 클라이언트를 띄웁니다. 소켓 선택 빌드에 포함되며, CTest에 제어 패킷 검사 네 개와 snapshot 검사 네 개가 포함됩니다. CTest는 빌드 디렉터리에 `network-load-<시나리오>.json`을 남기고 소켓 CI는 이를 산출물로 보관합니다.
 
 | 시나리오 | 재현·검증 범위 |
 | --- | --- |
@@ -387,13 +415,13 @@ mkdir -p ../network-load-results
   --connections 32 --workers 4 --json ../network-load-results/soak.json
 ```
 
-`--scenario`는 위 네 가지이며, `--duration-ms`는 500~600000, `--connections`는 4~256, `--workers`는 1~16입니다. 기본값은 soak·1000ms·8연결·4worker입니다. 실행 환경의 파일·소켓 한도도 충분해야 합니다.
+`--scenario`는 위 네 가지이며, `--duration-ms`는 500~600000, `--connections`는 4~256, `--workers`는 1~16입니다. `--snapshot-entities`는 0(기존 Ping/Pong) 또는 1~256이며 기본값은 0입니다. 나머지 기본값은 soak·1000ms·8연결·4worker입니다. 실행 환경의 파일·소켓 한도도 충분해야 합니다.
 
 `duration_ms`는 부하 단계의 실제 시간이며 요청·응답 집계에는 준비와 마무리 단계도 포함됩니다. 전체 응답 수를 이 시간으로 나눈 값을 처리량으로 해석하면 안 됩니다.
 
 JSON의 `scheduled = sent + skipped`, `sent = responses`, `cancelled = 0`을 검증합니다. `sent`는 부하 생성기에 수락한 정상 요청 수이며, 실제 응답으로 전달을 확인합니다. `response_latency_*`는 전송한 요청의 예약 시각부터 응답까지로, 건너뛴 요청은 포함하지 않습니다. 분위수는 히스토그램 버킷 상한이며 `latency_overflows`도 함께 기록합니다. `slow_written_bytes`와 느린 세션의 프레임·송신 대기 수치는 정상 응답 지표에서 분리합니다.
 
-로컬 Release 확장 실행 결과는 다음과 같습니다. worker는 4개, 서버의 세션별 송신 큐는 22바이트·1항목으로 설정해 역압 경로를 자주 통과시켰습니다. 원본 JSON은 로컬 `out/network-load-results/`에 보관합니다.
+Protobuf 전환 전(v1)의 로컬 Release 확장 실행 결과는 다음과 같습니다. worker는 4개, 서버의 세션별 송신 큐는 22바이트·1항목으로 설정해 역압 경로를 자주 통과시켰습니다. 원본 JSON은 로컬 `out/network-load-results/`에 보관합니다.
 
 | 시나리오 | 부하 시간 | 최대 활성 연결 | 전송 요청 / 응답 | 생성 단계 건너뜀 | 수락 / 종료 연결 |
 | --- | --- | --- | --- | --- | --- |
@@ -406,11 +434,51 @@ JSON의 `scheduled = sent + skipped`, `sent = responses`, `cancelled = 0`을 검
 
 이 실행은 같은 프로세스의 localhost 검사입니다. `max_buffer_bytes`와 보고하는 예약량은 논리적 버퍼 상한이며 RSS나 커널 메모리 상한이 아닙니다. 실제 망의 지연·손실과 수시간 이상의 서비스 부하는 별도 검증이 필요합니다.
 
+### Protobuf v2와 스냅샷 검사
+
+패킷 형식은 **`u32 LE payload 길이 | u16 LE 메시지 ID | Protobuf 본문`**입니다. 길이는 ID와 본문을 포함하며 길이 접두사 자체는 제외합니다. `wire_version=2`이고 이전 v1 고정 배치와 호환되지 않습니다. 클라이언트와 서버를 함께 갱신해야 합니다. 유효한 v2 Handshake의 버전 불일치는 거절 ACK로 알리지만, v1 본문은 형식 오류로 종료될 수 있습니다.
+
+| ID | 메시지 | 방향·용도 |
+| --- | --- | --- |
+| 1 / 2 | Handshake / HandshakeAck | 버전·빌드 협상과 결과 |
+| 3 / 4 | Ping / Pong | 왕복 응답 검사 |
+| 5 | StateSnapshot | 서버 → 클라이언트, tick·처리 입력 번호·개체 목록 |
+| 0xF001 | SnapshotProbe | 클라이언트 → 서버, 합성 snapshot 요청 전용 |
+
+제어 패킷은 ID를 포함해 32바이트, snapshot은 16KiB, 개체 목록은 256개, Protobuf 재귀 깊이는 16으로 제한합니다. 빈 snapshot은 유효하며 probe 요청 개수는 1~256입니다. 필수 값은 proto3 `optional`의 존재 여부로 확인하므로 0과 누락을 구분합니다. 개체 ID 중복·0, 정의되지 않은 상태, 좌표·높이·HP 범위 오류를 거절합니다. 반복 개수는 생성 parser가 개체를 할당하기 전에 검사합니다. 향후 필드 삭제 시 번호를 `reserved`로 남기고 재사용하지 않습니다.
+
+`session::Config::enable_snapshot_probe`는 기본 `false`입니다. 네트워크 검사에서만 켜며, 수신 버퍼를 최대 프레임+수신 chunk 이상, 송신 큐를 최대 프레임 이상으로 설정해야 합니다. 호스트 버퍼 예약량에도 이 최대 크기를 반영합니다. 이 예약량에는 Protobuf/DTO의 일시적 파싱·인코딩 객체와 allocator overhead, 커널 메모리는 포함하지 않습니다.
+
+합성 응답의 tick·처리 입력 번호는 요청 번호를 그대로 사용합니다. 개체의 바닥 좌표·점프 높이·HP는 전송 검사용이며 실제 게임 상태·입력 처리·단위가 아닙니다. 이 경로는 계정 인증이나 전투 프로토콜을 구현한 것이 아닙니다.
+
+```sh
+# 소켓 선택 빌드 뒤 실행 (build 경로는 사용하는 구성에 맞게 변경)
+ctest --test-dir out/socket-macos-debug --output-on-failure
+./out/socket-macos-debug/network-load-check --scenario soak \
+  --snapshot-entities 256 --duration-ms 30000 --connections 16 --workers 4 \
+  --json snapshot-soak.json
+./out/socket-macos-debug/network-load-check --scenario isolation \
+  --snapshot-entities 256 --duration-ms 10000 --connections 16 --workers 4
+```
+
+JSON의 `snapshot_packet_bytes`는 관측한 snapshot 패킷 최대 크기(ID 포함, 길이 접두사 제외), `snapshot_entities`는 요청 개수입니다. 제어 모드는 둘 다 0입니다. 크기별 왕복 검사, 생성 타입과 DTO 상호 운용, 필수 값·잘못된 enum·깊은 입력·과다 반복 거절, 실제 TCP 분할·합쳐짐·역압·기본 비활성화·종료를 자동 검사합니다.
+
+2026-11-29 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **75개 검사 통과**. 고정 Protobuf·Abseil 소스에서 CI와 같은 옵션으로 정적 라이브러리를 빌드한 구성도 별도로 검사했습니다. 새 브랜치의 Windows·Linux 및 원격 CI 결과는 아직 없습니다.
+
+Release 확장 실행은 4worker, 최대 16연결, 256개 개체(6,090바이트 패킷, 접두사 포함 6,094바이트)로 진행했습니다. JSON과 검사 로그는 로컬 `out/protobuf-network-results/`에 보관합니다.
+
+| 시나리오 | 부하 시간 | 정상 요청 / 응답 | 건너뜀 / 취소 | 정상 응답 p99 |
+| --- | --- | --- | --- | --- |
+| soak | 30초 | 48,016 / 48,016 | 0 / 0 | 4.863ms |
+| isolation (정상 8 + 느린 8) | 10초 | 8,008 / 8,008 | 0 / 0 | 4.607ms |
+
+두 실행 모두 최종 활성 연결·버퍼 예약량은 0입니다. isolation의 느린 연결에서 송신 대기 624회를 관측하면서 정상 연결은 응답을 계속 받았습니다. 같은 프로세스의 localhost 측정이며 실제 망·수시간 부하 성능을 보장하지 않습니다. 프로토콜 상한은 합성 데이터와 별개로 최댓값 좌표·높이·HP를 가진 256개 개체(7,444바이트)의 왕복으로도 검사했습니다.
+
 ## 아직 확정하지 않은 것
 
 확정된 것은 엔진 독립 C++ 서버 + Axmol 기반 2D 클라이언트, 방 단위 횡스크롤 액션 MO 방향과 개발 환경입니다. 아래는 측정·결정 전의 제안입니다.
 
-- 전투 입력·snapshot의 전송 방식(TCP 유지 / UDP 기반 GameNetworkingSockets)과 패킷 직렬화 방식. 연결 협상 경로는 cpp-network(standalone Asio, TCP)로 구현했습니다
+- 전투 입력·snapshot의 최종 전송 방식(TCP 유지 / UDP 기반 GameNetworkingSockets). 직렬화는 Protobuf로 시작하며, 연결 협상과 합성 snapshot은 cpp-network(standalone Asio, TCP)로 검증합니다
 - 첫 시제품은 2인으로 검증합니다. 최종 파티 정원(4인 PvE 후보), tick rate(30/60 Hz 대조 예정), snapshot 주기는 측정 후 결정합니다
 - 영속 계층(PostgreSQL 제안), 장애 시 던전 중단·입장 자원 복구 정책
 - Room 실행기의 최종 구현 — 공유 worker 풀을 기준으로 후보를 비교할 예정

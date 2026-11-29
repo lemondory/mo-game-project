@@ -1,0 +1,54 @@
+syntax = "proto3";
+package mo.wire;
+
+// wire v2: 바깥의 u32 LE 길이 + u16 LE 메시지 ID 뒤에 이 본문이 온다.
+// optional은 값 0과 필드 누락을 구분한다. 필수 여부·범위는 adapter에서 검증한다.
+// 배포한 필드 번호는 재사용하지 않고, 삭제 시 번호와 이름을 reserved로 남긴다.
+message Handshake {
+  optional fixed32 version = 1;
+  optional fixed64 client_nonce = 2;
+  optional fixed32 build_id = 3;
+}
+enum HandshakeStatus {
+  HANDSHAKE_ACCEPTED = 0;
+  HANDSHAKE_VERSION_MISMATCH = 1;
+  HANDSHAKE_BUILD_MISMATCH = 2;
+  HANDSHAKE_REJECTED = 3;
+}
+message HandshakeAck {
+  optional HandshakeStatus status = 1;
+  optional fixed32 server_version = 2;
+  optional fixed64 session = 3;
+}
+message Ping { optional fixed64 sent_at_us = 1; }
+message Pong {
+  optional fixed64 echoed_sent_at_us = 1;
+  optional fixed64 replied_at_us = 2;
+}
+
+// 네트워크 검사용 요청. 서버 설정으로 명시적으로 켠 경우에만 처리한다.
+// 게임 클라이언트가 서버 상태나 생성 개체 수를 정하는 API가 아니다.
+message SnapshotProbe {
+  optional fixed64 request_id = 1;
+  optional uint32 entity_count = 2; // 1..256
+}
+enum ActorState {
+  ACTOR_UNSPECIFIED = 0;
+  ACTOR_IDLE = 1;
+  ACTOR_MOVING = 2;
+  ACTOR_ATTACKING = 3;
+}
+// 첫 2D 상태 전송 실험의 스키마. 좌표 단위와 전투 의미는 아직 확정하지 않았다.
+message EntityState {
+  optional fixed64 entity_id = 1;
+  optional sint32 x = 2;
+  optional sint32 y = 3;
+  optional sint32 height = 4;
+  optional uint32 hp = 5;
+  optional ActorState state = 6;
+}
+message StateSnapshot {
+  optional fixed64 server_tick = 1;
+  optional fixed64 processed_input_seq = 2;
+  repeated EntityState entities = 3; // 최대 256, 전체 메시지 최대 16 KiB
+}

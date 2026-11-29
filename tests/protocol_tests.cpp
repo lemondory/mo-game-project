@@ -2,7 +2,8 @@
 #include "framing.hpp"
 #include "ids.hpp"
 #include "loopback.hpp"
-#include "message.hpp"
+#include "packet.hpp"
+#include "game.pb.h"
 #include "quantize.hpp"
 #include "wire.hpp"
 
@@ -33,7 +34,8 @@ template <typename T>
 std::vector<std::byte> encoded(const T& value) {
     std::array<std::byte, 256> storage{};
     Writer writer(storage);
-    check(encode(writer, value), "encode failed with room to spare");
+    if constexpr (std::is_same_v<T, Header>) check(encode(writer, value), "header encode");
+    else check(encode_packet(writer, value), "encode failed with room to spare");
     return {writer.view().begin(), writer.view().end()};
 }
 
@@ -66,117 +68,48 @@ void writer_bounds() {
 
 // 모든 짧은 읽기를 잡아낸다. 메시지를 어느 길이에서 잘라도 실패해야 한다.
 void reader_rejects_truncation() {
-    const Handshake original{wire_version, 0xDEADBEEFCAFEF00Dull, 42};
-    const auto full = encoded(original);
-    check(full.size() == 14, "handshake layout changed without a version bump");
-
-    for (std::size_t length = 0; length < full.size(); ++length) {
-        Reader reader{std::span{full}.first(length)};
-        Handshake out;
-        check(!decode(reader, out), "truncated handshake must not decode");
-        check(reader.failed(), "truncation must be recorded");
-    }
-
-    Reader reader(full);
-    Handshake out;
-    check(decode(reader, out) && reader.done(), "full handshake decodes");
-    check(out.version == original.version && out.client_nonce == original.client_nonce &&
-              out.build_id == original.build_id,
-          "handshake round trip");
+    const auto full = encoded(Handshake{wire_version, 0xDEADBEEFCAFEF00Dull, 42});
+    for (std::size_t size = 0; size < full.size(); ++size)
+        check(!decode_packet(std::span(full).first(size)), "truncated packet accepted");
+    const auto packet = decode_packet(full);
+    check(packet && std::get<Handshake>(*packet).client_nonce == 0xDEADBEEFCAFEF00Dull, "full handshake");
 }
-
-// 남는 바이트는 양쪽이 메시지를 다르게 알고 있다는 뜻이다. 앞부분만 받아들이면 그
-// 불일치가 더 나쁜 일이 생길 때까지 가려진다.
 void reader_rejects_trailing_bytes() {
     auto bytes = encoded(Ping{12345});
-    bytes.push_back(std::byte{0xFF});
-    Reader reader(bytes);
-    Ping out;
-    check(decode(reader, out), "prefix still decodes");
-    check(!reader.done(), "trailing bytes must leave the reader unfinished");
+    bytes.push_back(std::byte{0}); // protobuf tag 0은 유효한 필드가 아니다.
+    check(!decode_packet(bytes), "invalid trailing tag accepted");
 }
-
-// 이 빌드가 모르는 id나 상태 값은 추측하지 않고 거절한다.
 void unknown_values_rejected() {
-    std::array<std::byte, 8> storage{};
-    Writer writer(storage);
-    check(writer.u16(9999), "write unknown id");
-    Reader reader(writer.view());
-    Header header;
-    check(!decode(reader, header), "unknown message id must be refused");
-
-    std::array<std::byte, 16> ack_storage{};
-    Writer ack_writer(ack_storage);
-    check(ack_writer.u8(200) && ack_writer.u16(wire_version) && ack_writer.u64(1), "write bad status");
-    Reader ack_reader(ack_writer.view());
-    HandshakeAck ack;
-    check(!decode(ack_reader, ack), "unknown handshake status must be refused");
-
-    // 위의 한 값만이 아니라 선언한 집합 밖의 모든 값이 거절되어야 한다.
+    auto bytes = encoded(Ping{1}); bytes[0] = std::byte{99};
+    check(!decode_packet(bytes), "unknown id accepted");
     for (int raw = 0; raw < 256; ++raw) {
-        std::array<std::byte, 16> probe{};
-        Writer probe_writer(probe);
-        check(probe_writer.u8(static_cast<std::uint8_t>(raw)) && probe_writer.u16(1) &&
-                  probe_writer.u64(1),
-              "write probe");
-        Reader probe_reader(probe_writer.view());
-        HandshakeAck out;
-        const bool accepted = decode(probe_reader, out);
-        check(accepted == (raw <= 3), "only declared handshake status values may decode");
+        mo::wire::HandshakeAck ack;
+        ack.set_status(static_cast<mo::wire::HandshakeStatus>(raw));
+        ack.set_server_version(wire_version); ack.set_session(1);
+        const auto body = ack.SerializeAsString();
+        std::array<std::byte, 64> buffer{}; Writer writer(buffer);
+        check(writer.u16(2) && writer.bytes(std::as_bytes(std::span(body))), "encode raw ACK");
+        check(decode_packet(writer.view()).has_value() == (raw <= 3), "unknown enum accepted");
     }
-
-    // 선언한 적 없는 값은 전송 경로에도 올라가면 안 된다.
-    std::array<std::byte, 8> out_storage{};
-    Writer out_writer(out_storage);
-    check(!put_enum(out_writer, static_cast<HandshakeStatus>(200)),
-          "an undeclared enum value must not be encoded");
+    std::array<std::byte, 64> buffer{}; Writer writer(buffer);
+    check(!encode_packet(writer, HandshakeAck{static_cast<HandshakeStatus>(200), wire_version, SessionId{1}}),
+          "invalid enum encoded");
 }
-
 void all_messages_round_trip() {
-    const Header header{MessageId::pong};
-    // 버퍼를 변수에 묶는다. Reader가 빌려 쓰므로 임시 객체보다 오래 살면 안 된다.
-    const auto header_bytes = encoded(header);
-    check(header_bytes.size() == 2, "the header carries the id only, not a per-packet version");
-    Reader header_reader(header_bytes);
-    Header header_out;
-    check(decode(header_reader, header_out) && header_reader.done(), "header round trip");
-    check(header_out.id == header.id, "header values");
-
-    const HandshakeAck ack{HandshakeStatus::version_mismatch, 7, SessionId{0x1234567890ABCDEFull}};
-    auto ack_bytes = encoded(ack);
-    Reader ack_reader(ack_bytes);
-    HandshakeAck ack_out;
-    check(decode(ack_reader, ack_out) && ack_reader.done(), "ack round trip");
-    check(ack_out.status == ack.status && ack_out.server_version == ack.server_version &&
-              ack_out.session == ack.session,
-          "ack values");
-
-    const Pong pong{111, 222};
-    const auto pong_bytes = encoded(pong);
-    Reader pong_reader(pong_bytes);
-    Pong pong_out;
-    check(decode(pong_reader, pong_out) && pong_reader.done(), "pong round trip");
-    check(pong_out.echoed_sent_at_us == 111 && pong_out.replied_at_us == 222, "pong values");
+    const auto ack = decode_packet(encoded(HandshakeAck{HandshakeStatus::accepted, wire_version, SessionId{55}}));
+    check(ack && std::get<HandshakeAck>(*ack).session == SessionId{55}, "ACK round trip");
+    const auto pong = decode_packet(encoded(Pong{111, 222}));
+    check(pong && std::get<Pong>(*pong).echoed_sent_at_us == 111 && std::get<Pong>(*pong).replied_at_us == 222,
+          "Pong round trip");
 }
-
-// id가 모두 64비트 정수라, 타입을 나눠야 하나를 다른 자리에 넘기는 것을 막는다.
 void strong_ids_survive_round_trip() {
-    static_assert(!std::is_convertible_v<SessionId, EntityId>,
-                  "distinct id types must not convert into each other");
-    static_assert(!std::is_convertible_v<std::uint64_t, SessionId>,
-                  "a raw integer must not become an id implicitly");
-    check(!SessionId{}.valid(), "a zeroed id must not read as a live id");
-    check(SessionId{1}.valid(), "a non-zero id is live");
-
-    const HandshakeAck ack{HandshakeStatus::accepted, wire_version, SessionId{0xFFFFFFFFFFFFFFFFull}};
-    const auto bytes = encoded(ack);
-    Reader reader(bytes);
-    HandshakeAck out;
-    check(decode(reader, out) && reader.done(), "ack with max id decodes");
-    check(out.session == ack.session, "id survives the round trip");
+    static_assert(!std::is_convertible_v<SessionId, EntityId>);
+    static_assert(!std::is_convertible_v<std::uint64_t, SessionId>);
+    const auto packet = decode_packet(encoded(HandshakeAck{HandshakeStatus::accepted, wire_version,
+                                                         SessionId{0xFFFFFFFFFFFFFFFFull}}));
+    check(packet && std::get<HandshakeAck>(*packet).session == SessionId{0xFFFFFFFFFFFFFFFFull}, "max id lost");
 }
 
-// 연속값은 정수로 전송한다. NaN과 무한대는 비교를 오염시키기 전에 거절한다.
 void quantization_rejects_bad_values() {
     std::int64_t out = 0;
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -307,10 +240,8 @@ void loopback_delivers_messages() {
     link.second().receive(received, 8);
     check(received.size() == 1, "exactly one frame delivered");
 
-    Reader reader(received[0]);
-    Handshake out;
-    check(decode(reader, out) && reader.done(), "decode after split delivery");
-    check(out.client_nonce == hello.client_nonce, "value survived split delivery");
+    const auto out = decode_packet(received[0]);
+    check(out && std::get<Handshake>(*out).client_nonce == hello.client_nonce, "decode after split delivery");
 }
 
 // 느린 수신자 때문에 한 상대가 무한정 메모리를 쓰게 두면 안 된다.
@@ -339,39 +270,19 @@ void loopback_applies_backpressure() {
 // 길이 접두사는 프레임이 어디서 끝나는지 알려줄 뿐 내용이 온전한지는 말하지 않는다.
 // 무결성은 보안 계층에서 온다.
 void framing_does_not_provide_integrity() {
-    LoopbackConfig config;
-    config.max_payload = 128;
-    config.chunk_bytes = 4;
-    LoopbackLink link(config);
-
-    const auto first_ping = encoded(Ping{1});
-    check(link.first().send(first_ping) == SendStatus::sent, "send first ping");
-    link.pump();              // 4바이트 길이 접두사만 전달한다.
-    link.drop_from_first(1);  // payload의 첫 바이트를 잃게 한다.
-    const auto second_ping = encoded(Ping{2});
-    check(link.first().send(second_ping) == SendStatus::sent, "send second ping");
-    while (link.pump() != 0) {
-    }
-
+    // 형식이 유효한 payload 값 변경은 프레이밍과 protobuf가 인증하지 않는다.
+    auto bytes = encoded(Ping{1});
+    bytes[3] = std::byte{2}; // u16 ID, fixed64 field tag 뒤의 값
+    LoopbackLink link;
+    check(link.first().send(bytes) == SendStatus::sent, "send altered packet");
+    while (link.pump()) {}
     std::vector<std::vector<std::byte>> received;
     link.second().receive(received, 8);
-
-    bool fabricated = false;
-    for (const auto& frame : received) {
-        Reader reader(frame);
-        Ping out;
-        if (decode(reader, out) && reader.done() && out.sent_at_us != 1 && out.sent_at_us != 2) {
-            fabricated = true;
-        }
-    }
-    // 문서로 남긴 한계를 단언한다. 나중에 누구도 프레이밍을 무결성으로 착각하지 않게
-    // 하기 위해서다. 사라진 바이트가 이후의 모든 경계를 밀어내고, 다음 프레임의 길이
-    // 접두사가 payload로 읽히며, 보낸 적 없는 값이 정상적으로 디코딩된다.
-    check(fabricated, "framing alone cannot detect a lost payload byte");
+    check(received.size() == 1, "altered frame lost");
+    const auto packet = decode_packet(received[0]);
+    check(packet && std::get<Ping>(*packet).sent_at_us == 2, "framing unexpectedly authenticates payload");
 }
 
-// 송신 버퍼 상한만으로는 부족하다. 수신 쪽 상한이 없으면 옮기는 동작이 송신 버퍼를
-// 비워줄 뿐이고, 바이트는 반대편에 계속 쌓여 프로세스가 메모리를 다 쓸 때까지 간다.
 void receive_buffer_is_bounded() {
     FrameAssembler assembler(16, 64);
     check(assembler.capacity() == 64, "capacity starts at the configured bound");

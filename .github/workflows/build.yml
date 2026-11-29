@@ -7,7 +7,7 @@ permissions:
 jobs:
   native:
     name: ${{ matrix.os }} / ${{ matrix.build }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +43,9 @@ jobs:
           xcodebuild -version
           clang++ --version
           xcrun --show-sdk-version
+      - uses: ./.github/actions/setup-protobuf
+        with:
+          config: ${{ endsWith(matrix.build, 'debug') && 'Debug' || 'Release' }}
       - run: cmake --preset ${{ matrix.configure }}
       - run: cmake --build --preset ${{ matrix.build }} --parallel 2
       - run: ctest --preset ${{ matrix.build }} --output-log out/build/${{ matrix.configure }}/ctest.log
@@ -60,7 +63,7 @@ jobs:
 
   sanitizer:
     name: Linux / ${{ matrix.sanitizer }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     runs-on: ubuntu-24.04
     env:
       # 정의되지 않은 동작도 진단만 출력하고 통과하지 않도록 한다.
@@ -71,6 +74,9 @@ jobs:
         sanitizer: [address, thread]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-protobuf
+        with:
+          config: Debug
       - run: cmake --preset linux-debug -B out/build/sanitizer -DMO_SANITIZER=${{ matrix.sanitizer }}
       - run: cmake --build out/build/sanitizer --parallel 2
       - run: ctest --test-dir out/build/sanitizer --output-on-failure --no-tests=error --output-log out/build/sanitizer/ctest.log

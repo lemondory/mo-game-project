@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   integration:
-    timeout-minutes: 15
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +76,9 @@ jobs:
       - name: Select macOS toolchain
         if: runner.os == 'macOS'
         run: sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+      - uses: ./.github/actions/setup-protobuf
+        with:
+          config: ${{ matrix.config }}
       - run: cmake --preset ${{ matrix.preset }} -B out/socket-ci -DMO_BUILD_SOCKET_SESSION=ON -DMO_SANITIZER=${{ matrix.sanitizer }}
       - run: cmake --build out/socket-ci --config ${{ matrix.config }} --parallel 2
       - run: ctest --test-dir out/socket-ci -C ${{ matrix.config }} --output-on-failure --no-tests=error --output-log out/socket-ci/ctest.log

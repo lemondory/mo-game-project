@@ -34,7 +34,7 @@ struct Fixture {
     tcp::acceptor listener{io, {asio::ip::address_v4::loopback(), 0}};
     tcp::socket client{io};
     std::unique_ptr<n::SocketSession> server;
-    t::FrameAssembler responses{p::max_control_packet_bytes, 65536};
+    t::FrameAssembler responses{p::max_snapshot_packet_bytes, 65536};
     std::vector<p::Packet> packets;
     std::optional<n::SocketResult> result;
     unsigned closes = 0;
@@ -235,7 +235,7 @@ void stalled_client() {
     accepted.set_option(asio::socket_base::send_buffer_size(1024));
     n::SocketConfig config;
     config.transport.send_messages = 1;
-    config.transport.send_bytes = 22;
+    config.transport.send_bytes = p::max_control_packet_bytes + t::length_prefix_bytes;
     config.session.handshake_timeout = 10s;
     config.session.idle_timeout = 10s;
     config.session.send_timeout = 200ms;
@@ -266,7 +266,7 @@ void stalled_client() {
     // 정확한 정책은 session.timeouts에서 가상 시각으로 별도 검사한다.
     check(result->stats.frames > 1 && result->stats.accepted_send_bytes > 0 && result->stats.send_blocks > 0,
           "stalled client did not exercise traffic/backpressure");
-    check(result->stats.peak_receive_bytes <= config.receive_buffer_bytes && result->stats.peak_send_bytes <= 22,
+    check(result->stats.peak_receive_bytes <= config.receive_buffer_bytes && result->stats.peak_send_bytes <= config.transport.send_bytes,
           "stalled client exceeded bounds");
 }
 
@@ -314,6 +314,60 @@ void multithread() {
     server.close(); client.close(); work.reset(); io.stop(); workers.clear();
     check(closed == 2 && replies == 101 && !failed, "multithreaded session exchange");
 }
+
+void snapshots() {
+    n::SocketConfig config;
+    config.session.enable_snapshot_probe = true;
+    config.receive_buffer_bytes = 32768;
+    config.transport.receive_chunk = 1;
+    config.transport.send_bytes = p::max_snapshot_packet_bytes + t::length_prefix_bytes;
+    config.transport.send_messages = 1;
+    Fixture fixture(config);
+    auto batch = wire(p::Handshake{p::wire_version, 0, 1});
+    for (const auto count : {1u, 8u, 64u, 256u}) {
+        const auto probe = wire(p::SnapshotProbe{count, count});
+        batch.insert(batch.end(), probe.begin(), probe.end());
+    }
+    fixture.send(batch); fixture.server->start();
+    fixture.until([&] { return fixture.packets.size() == 5; });
+    for (std::size_t i = 1; i < fixture.packets.size(); ++i) {
+        const auto& snapshot = std::get<p::StateSnapshot>(fixture.packets[i]);
+        check(snapshot.entities.size() == snapshot.processed_input_seq, "snapshot count/token mismatch");
+        check(snapshot.server_tick == snapshot.processed_input_seq && snapshot.entities.front().x == -10000,
+              "snapshot data mismatch");
+    }
+    fixture.finish();
+    check(fixture.result->stats.frames == 5 &&
+          fixture.result->stats.peak_send_bytes <= config.transport.send_bytes, "snapshot bounds/accounting");
+}
+void snapshot_rejection() {
+    for (int mode = 0; mode < 5; ++mode) {
+        n::SocketConfig config;
+        config.session.enable_snapshot_probe = mode != 0;
+        if (mode != 0) config.receive_buffer_bytes = 32768;
+        Fixture fixture(config); fixture.server->start();
+        if (mode != 1) {
+            fixture.send(wire(p::Handshake{p::wire_version, 0, 1}));
+            fixture.until([&] { return fixture.packets.size() == 1; });
+        }
+        if (mode == 2) {
+            auto invalid = wire(p::SnapshotProbe{1, 256}); invalid.pop_back();
+            // Keep the frame complete while truncating the protobuf field.
+            invalid[0] = static_cast<std::byte>(std::to_integer<unsigned>(invalid[0]) - 1); fixture.send(invalid);
+        } else if (mode == 3) {
+            const std::array<std::byte, 4> oversized{std::byte{1}, std::byte{0x40}, std::byte{0}, std::byte{0}};
+            fixture.send(oversized);
+        } else if (mode == 4) fixture.send(wire(p::StateSnapshot{}));
+        else fixture.send(wire(p::SnapshotProbe{1, 256}));
+        fixture.until_closed();
+        check(fixture.result->reason == (mode < 2 || mode == 4 ? s::CloseReason::unexpected_message : s::CloseReason::invalid_packet),
+              "snapshot rejection reason");
+    }
+    n::SocketConfig invalid; invalid.session.enable_snapshot_probe = true;
+    bool rejected = false;
+    try { (void)n::socket_session_buffer_reservation(invalid); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "snapshot mode accepted insufficient receive buffer");
+}
 } // 익명 네임스페이스 끝
 
 int main(int argc, char** argv) {
@@ -327,6 +381,8 @@ int main(int argc, char** argv) {
         else if (name == "timeouts") timeouts();
         else if (name == "shutdown") shutdown();
         else if (name == "stalled_client") stalled_client();
+        else if (name == "snapshots") snapshots();
+        else if (name == "snapshot_rejection") snapshot_rejection();
         else if (name == "multithread") multithread();
         else throw std::runtime_error("unknown test case");
         std::cout << "PASS " << name << '\n';

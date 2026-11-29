@@ -1,0 +1,11 @@
+{
+  "repository": "protocolbuffers/protobuf",
+  "commit": "6a6cd88c262ffdb1738167a47d5fcc7a3eb4edac",
+  "release": "34.0",
+  "cmake_version": "34.0.0",
+  "protoc_version": "libprotoc 34.0",
+  "abseil": {
+    "repository": "abseil/abseil-cpp",
+    "commit": "76bb24329e8bf5f39704eb10d21b9a80befa7c81"
+  }
+}

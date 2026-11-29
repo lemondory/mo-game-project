@@ -96,7 +96,7 @@ void order() {
 void rejection() {
     for (bool wrong_version : {true, false}) {
         s::Session session(config(), p::SessionId{1}, 1, start);
-        deliver(session, bytes(p::Handshake{static_cast<std::uint16_t>(wrong_version ? 99 : 1),
+        deliver(session, bytes(p::Handshake{static_cast<std::uint16_t>(wrong_version ? 99 : p::wire_version),
                                             0, wrong_version ? 7u : 99u}));
         check(session.state() == s::State::closing, "rejection not pending");
         const auto ack = std::get<p::HandshakeAck>(*p::decode_packet(session.output()->bytes));
@@ -202,7 +202,7 @@ void lifetime() {
 
 void loopback() {
     t::LoopbackConfig cfg;
-    cfg.max_payload = 18; cfg.send_buffer_bytes = 22; cfg.receive_buffer_bytes = 22; cfg.chunk_bytes = 1;
+    cfg.max_payload = p::max_control_packet_bytes; cfg.send_buffer_bytes = p::max_control_packet_bytes + 4; cfg.receive_buffer_bytes = p::max_control_packet_bytes + 4; cfg.chunk_bytes = 1;
     t::LoopbackLink link(cfg);
     s::Session server(config(), p::SessionId{42}, 1, start);
     check(link.first().send(hello()) == t::SendStatus::sent, "hello not queued");
