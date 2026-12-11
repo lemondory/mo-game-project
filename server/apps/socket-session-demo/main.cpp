@@ -22,6 +22,7 @@ template<class T> std::vector<std::byte> wire(const T& message) {
 
 int main() {
     try {
+        auto logger = std::make_shared<mo::log::Logger>(mo::log::Config{}, mo::log::stream_sink(std::clog));
         asio::io_context io;
         tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
         const auto endpoint = listener.local_endpoint();
@@ -43,7 +44,7 @@ int main() {
         listener.async_accept(serial, [&](std::error_code error, n::SessionSocket socket) {
             if (error) { failed = true; return; }
             listener.close();
-            n::SocketConfig config; config.session.build_id = 7;
+            n::SocketConfig config; config.session.build_id = 7; config.logger = logger;
             server = std::make_unique<n::SocketSession>(std::move(socket), config, p::SessionId{42}, 1,
                 [&](auto result) {
                     std::cout << "Server closed; frames=" << result.stats.frames
@@ -82,6 +83,11 @@ int main() {
                 throw std::runtime_error("handshake blocked");
         });
         io.run();
+        logger->close();
+        const auto logs = logger->stats();
+        std::cout << "Logs accepted=" << logs.accepted << ", written=" << logs.written
+                  << ", dropped=" << logs.dropped_full + logs.dropped_closed
+                  << ", failed=" << logs.write_failed + logs.flush_failed << '\n';
         return success && !failed && closed == 2 ? 0 : 1;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

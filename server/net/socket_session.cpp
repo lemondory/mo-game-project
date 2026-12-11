@@ -11,6 +11,30 @@
 
 namespace mo::net {
 
+namespace {
+std::string_view reason_name(session::CloseReason reason) {
+    using R = session::CloseReason;
+    switch (reason) {
+    case R::none: return "none"; case R::version_mismatch: return "version_mismatch";
+    case R::build_mismatch: return "build_mismatch"; case R::invalid_packet: return "invalid_packet";
+    case R::unexpected_message: return "unexpected_message"; case R::handshake_timeout: return "handshake_timeout";
+    case R::idle_timeout: return "idle_timeout"; case R::send_timeout: return "send_timeout";
+    case R::close_timeout: return "close_timeout"; case R::local_close: return "local_close";
+    case R::peer_eof: return "peer_eof"; case R::transport_error: return "transport_error";
+    }
+    return "unknown";
+}
+std::string_view transport_name(cpp_network::CloseReason reason) {
+    using R = cpp_network::CloseReason;
+    switch (reason) {
+    case R::local: return "local"; case R::peer: return "peer"; case R::io_error: return "io_error";
+    case R::callback_error: return "callback_error"; case R::drained: return "drained";
+    case R::drain_timeout: return "drain_timeout";
+    }
+    return "unknown";
+}
+} // namespace
+
 std::size_t socket_session_buffer_reservation(const SocketConfig& config) {
     const auto one_frame = session::packet_capacity(config.session) + transport::length_prefix_bytes;
     if (!config.transport.receive_chunk || !config.transport.send_messages ||
@@ -34,6 +58,7 @@ std::size_t socket_session_buffer_reservation(const SocketConfig& config) {
 struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
     SerialExecutor serial;
     const SocketConfig config;
+    const protocol::SessionId id;
     session::Session core;
     transport::FrameAssembler frames;
     asio::steady_timer timer;
@@ -48,10 +73,11 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
     bool timer_waiting = false;
     bool timer_cancel_requested = false;
     bool drain_requested = false;
+    bool handshake_reported = false;
 
     Impl(SerialExecutor executor, SocketConfig settings, protocol::SessionId id,
          std::uint64_t generation, OnClosed closed)
-        : serial(std::move(executor)), config(settings),
+        : serial(std::move(executor)), config(settings), id(id),
           core(config.session, id, generation, session::Clock::now()),
           frames(session::packet_capacity(config.session), config.receive_buffer_bytes),
           timer(serial), on_closed(std::move(closed)) {
@@ -59,6 +85,28 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
         (void)socket_session_buffer_reservation(config);
         if (!on_closed) throw std::invalid_argument("socket session close callback required");
         output.reserve(one_frame);
+    }
+
+    void emit(std::string_view event, log::Level level = log::Level::info,
+              std::string_view transport = {}, std::error_code error = {}) {
+        if (!config.logger) return;
+        log::Record record;
+        record.level = level; record.event = log::Token(event);
+        record.host_id = config.log_host_id; record.session_id = id.raw(); record.generation = core.generation();
+        record.reason = log::Token(reason_name(core.reason())); record.transport_reason = log::Token(transport);
+        record.error_code = error.value();
+        if (error) record.error_category = log::Token(error.category().name());
+        record.frames = stats.frames; record.received_bytes = stats.received_bytes;
+        record.completed_send_bytes = stats.completed_send_bytes; record.send_blocks = stats.send_blocks;
+        (void)config.logger->write(record);
+    }
+    void observe_handshake() {
+        if (handshake_reported) return;
+        if (core.state() == session::State::active) {
+            handshake_reported = true; emit("handshake_accepted");
+        } else if (core.state() == session::State::closing) {
+            handshake_reported = true; emit("handshake_rejected", log::Level::warning);
+        }
     }
 
     void attach(SessionSocket socket) {
@@ -108,6 +156,7 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
             ++stats.send_blocks;
         }
         core.on_send_result(pending->token, mapped, session::Clock::now());
+        observe_handshake();
         return mapped != session::SendResult::would_block;
     }
 
@@ -139,6 +188,7 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
             ++stats.frames;
             ++processed;
             (void)core.on_frame(core.generation(), frame, session::Clock::now());
+            observe_handshake();
         }
         if (core.state() == session::State::closed) connection->close();
         else if (core.close_mode() == session::CloseMode::drain) {
@@ -198,6 +248,10 @@ struct SocketSession::Impl : std::enable_shared_from_this<Impl> {
         core.on_transport_closed(core.generation(), error, session::Clock::now());
         finished = true;
         timer.cancel();
+        const auto level = core.reason() == session::CloseReason::transport_error ? log::Level::error :
+            core.reason() == session::CloseReason::local_close || core.reason() == session::CloseReason::peer_eof
+                ? log::Level::info : log::Level::warning;
+        emit("session_closed", level, transport_name(info.reason), info.error);
         const SocketResult result{core.reason(), stats};
         auto callback = std::move(on_closed);
         callback(result);
@@ -214,6 +268,7 @@ void SocketSession::start() {
     if (impl_->start_requested.exchange(true)) return;
     asio::post(impl_->serial, [self = impl_] {
         if (self->finished) return;
+        self->emit("connection_accepted");
         self->connection->start();
         self->drive();
     });

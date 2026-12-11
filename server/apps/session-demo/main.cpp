@@ -28,7 +28,7 @@ int main() {
         const s::Time start{};
         s::Session server(settings, p::SessionId{42}, 1, start);
         send(link.first(), p::Handshake{p::wire_version, 123, 7});
-        std::cout << "Client -> Handshake(version=1, build=7)\n";
+        std::cout << "Client -> Handshake(version=2, build=7)\n";
         bool ack_seen = false;
         for (int step = 0; step < 100; ++step) {
             const auto now = start + std::chrono::milliseconds(step);

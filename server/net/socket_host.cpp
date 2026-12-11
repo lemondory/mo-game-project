@@ -9,11 +9,24 @@
 #include <unordered_map>
 
 namespace mo::net {
+namespace {
+// 프로세스 내 여러 호스트가 같은 세션 ID를 배정해도 로그에서 구분한다.
+std::atomic<std::uint64_t> next_log_host_id{1};
+std::string_view reason_name(HostCloseReason reason) {
+    switch (reason) {
+    case HostCloseReason::local: return "local"; case HostCloseReason::listener_error: return "listener_error";
+    case HostCloseReason::session_error: return "session_error"; case HostCloseReason::callback_error: return "callback_error";
+    case HostCloseReason::id_exhausted: return "id_exhausted";
+    }
+    return "unknown";
+}
+} // namespace
 
 struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
     const asio::any_io_executor executor;
     SerialExecutor serial;
     const HostConfig config;
+    const std::uint64_t log_host_id{next_log_host_id.fetch_add(1)};
     const std::size_t reservation;
     const std::size_t capacity;
     HostCallbacks callbacks;
@@ -43,6 +56,19 @@ struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
           callbacks(std::move(handlers)), lifetime(serial) {
         if (!capacity || !callbacks.on_closed)
             throw std::invalid_argument("host needs room for one session and a close callback");
+    }
+
+    void emit(std::string_view event) {
+        if (!config.socket.logger) return;
+        log::Record record;
+        record.level = reason == HostCloseReason::local ? log::Level::info : log::Level::error;
+        record.event = log::Token(event); record.host_id = log_host_id;
+        record.reason = log::Token(reason_name(reason)); record.error_code = error.value();
+        if (error) record.error_category = log::Token(error.category().name());
+        record.accepted = current.accepted; record.closed = current.closed;
+        record.accept_pauses = current.accept_pauses; record.active = current.active;
+        record.reserved_buffer_bytes = current.reserved_buffer_bytes;
+        (void)config.socket.logger->write(record);
     }
 
     void attach(asio::ip::tcp::endpoint endpoint) {
@@ -105,7 +131,9 @@ struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
         const auto id = next_id++;
         const auto weak = weak_from_this();
         try {
-            auto connection = std::make_unique<SocketSession>(std::move(socket), config.socket,
+            auto settings = config.socket;
+            settings.log_host_id = log_host_id;
+            auto connection = std::make_unique<SocketSession>(std::move(socket), settings,
                 protocol::SessionId{id}, id, [weak, id](SocketResult result) {
                     if (const auto self = weak.lock()) {
                         asio::post(self->serial, [self, id, result] { self->retire(id, result); });
@@ -142,6 +170,7 @@ struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
         retain_until_closed();
         if (close_requested) { stop(HostCloseReason::local); return; }
         accept_pending = true;
+        emit("host_started");
         listener->start();
     }
 
@@ -152,6 +181,7 @@ struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
             closing = true;
             reason = why;
             error = failure;
+            emit("host_stopping");
             listener->close();
             for (auto& [id, session] : sessions) {
                 (void)id;
@@ -165,6 +195,7 @@ struct SocketHost::Impl : std::enable_shared_from_this<Impl> {
         if (finished || !closing || !listener_closed || !sessions.empty()) return;
         finished = true;
         lifetime.cancel();
+        emit("host_closed");
         callbacks.on_session_closed = {};
         auto callback = std::move(callbacks.on_closed);
         try { callback(HostResult{reason, error, current}); } catch (...) {}

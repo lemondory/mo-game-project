@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session.hpp"
+#include "log.hpp"
 #include <cpp_network/connection.hpp>
 #include <asio/strand.hpp>
 #include <functional>
@@ -18,6 +19,8 @@ struct SocketConfig {
     std::size_t receive_buffer_bytes = 4096;
     std::size_t frames_per_turn = 32;
     std::chrono::microseconds processing_budget{500};
+    std::shared_ptr<log::Logger> logger{}; // 앱이 네트워크 종료 뒤까지 소유한다.
+    std::uint64_t log_host_id{}; // SocketHost가 배정. 단독 세션은 앱에서 지정 가능.
 };
 // 연결 하나의 논리적 버퍼 상한. 송신 큐·수신 조립기·읽기 청크·출력 사본을 포함한다.
 // 잘못된 설정이나 size_t 합산 overflow는 invalid_argument로 거절한다.

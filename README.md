@@ -13,7 +13,7 @@
   구현됨       구현됨        구현됨          구현됨           이후 연동       기반 구현됨
 ```
 
-메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 다중 연결 호스트·부하 검증의 선행 커밋을 포함하고 Protobuf 패킷과 합성 스냅샷의 TCP 검사를 추가합니다. 이 기능들은 아직 로컬 작업 브랜치에 있습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
+메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 호스트·부하·Protobuf 검사의 로컬 선행 커밋을 포함하고, 구조화 로그와 네트워크 이벤트 추적을 추가합니다. 이 기능들은 아직 로컬 작업 브랜치에 있습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
 
 네트워크 송수신은 별도 저장소인 [cpp-network](https://github.com/lemondory/cpp-network)에서 standalone Asio 기반으로 개발합니다. 바이트 송수신·대기량 제한·즉시 종료를 담당하며, 이 저장소의 `server/net/`이 그 위에 게임 세션을 연결합니다. [cpp-db](https://github.com/lemondory/cpp-db)는 드라이버 선택 전의 프로젝트 구조만 준비했습니다.
 
@@ -48,6 +48,7 @@ Axmol은 [공식 안정 LTS 계열](https://axmol.dev/)을 기준으로 선택�
 
 | 일감 | 예정 브랜치 | 완료 기준 |
 | --- | --- | --- |
+| 구조화 로그 | `feature/structured-logging` | 연결·협상·종료 이벤트, 비동기 JSONL 출력, 큐 상한·유실·출력 실패 집계 |
 | 호스트 정상 종료 | `feature/network-graceful-shutdown` | 신규 수락 중단, 수락한 송신의 기한 내 drain, 시간 초과·즉시 취소·중복 요청 검증 |
 | 접속·입력 속도 제한 | `feature/network-rate-limits` | 접속·메시지·바이트 속도의 상한과 초과 정책, 정상 연결의 응답 및 자원 반환 검증 |
 | 네트워크 검증·통합 | 위 기능별 develop PR | 최신 코드의 플랫폼 CI, 실제 자원 사용 추적·확장 부하, 문서와 통합 상태 확인 |
@@ -383,6 +384,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | 다중 연결 관리 | 게임 / feature/network-host | 세션 등록·해제, 연결 수·전체 버퍼 예약량 제한, 서버 전체 종료 구현; 로컬 4개 구성 각각 59개 검사 통과 |
 | 다중 연결 검증 | 게임 / feature/network-load-validation | 부하 실행기와 CI 검사 4개 구현; 로컬 4개 구성 각각 63개 검사 통과 |
 | Protobuf 네트워크 검사 | 게임 / feature/protobuf-network | v2 패킷·합성 snapshot·개수/크기 제한·TCP 부하 검사 구현, 검증 결과는 아래 참조 |
+| 구조화 로그 | 게임 / feature/structured-logging | 비동기 출력·종료 drain·이벤트 추적·유실 집계 구현; 로컬 검증 결과는 아래 참조 |
 | 호스트 정상 종료 | 게임 / feature/network-graceful-shutdown (예정) | 서버 전체 drain과 공통 종료 기한 보완 |
 | 접속·입력 속도 제한 | 게임 / feature/network-rate-limits (예정) | 요청량에 따른 CPU 점유 제한 정책과 검증 |
 
@@ -473,6 +475,44 @@ Release 확장 실행은 4worker, 최대 16연결, 256개 개체(6,090바이트 
 | isolation (정상 8 + 느린 8) | 10초 | 8,008 / 8,008 | 0 / 0 | 4.607ms |
 
 두 실행 모두 최종 활성 연결·버퍼 예약량은 0입니다. isolation의 느린 연결에서 송신 대기 624회를 관측하면서 정상 연결은 응답을 계속 받았습니다. 같은 프로세스의 localhost 측정이며 실제 망·수시간 부하 성능을 보장하지 않습니다. 프로토콜 상한은 합성 데이터와 별개로 최댓값 좌표·높이·HP를 가진 256개 개체(7,444바이트)의 왕복으로도 검사했습니다.
+
+### 구조화 로그
+
+[mo::logging](server/observability/log.hpp)은 네트워크·Protobuf에 의존하지 않는 공통 로그 모듈입니다. 현재 이벤트 연결은 소켓 어댑터에 두며 세션 코어와 Room 실행기는 로그 출력을 호출하지 않습니다. `SocketConfig::logger`에 앱이 소유하는 logger를 주입합니다. 기본값은 미설정이며, `socket-session-demo`는 표준 로그 스트림(`std::clog`)으로, 부하 실행기는 `--log-file`을 지정했을 때 파일로 출력합니다.
+
+| 이벤트 | 시점·내용 |
+| --- | --- |
+| `host_started` | 수락 시작 |
+| `connection_accepted` | 수락한 소켓의 세션 구동 시작, host·session·generation 식별자 |
+| `handshake_accepted` | 승인 ACK의 로컬 송신 큐 수락 후 활성 상태 전환. 상대 수신 확인은 아님 |
+| `handshake_rejected` | 버전·빌드 불일치로 거절 결정. ACK 전송 완료와 별개 |
+| `session_closed` | 전송 계층 종료 통지, 세션·transport 종료 사유, 오류 category/code, 누적 프레임·바이트·송신 대기 횟수 |
+| `host_stopping` / `host_closed` | 종료 시작 / listener와 모든 세션 정리 완료, 수락·종료·수락 중단 횟수와 활성 연결·예약량 |
+
+로그는 JSONL(한 줄에 JSON 객체 하나), `schema=1` 형식입니다. `timestamp_us`는 큐 수락 시 Unix 시각이며 시계 보정으로 역행할 수 있습니다. `run_id`는 프로세스 ID·생성 시각·프로세스 내 logger 번호를 조합하고, `sequence`는 해당 logger가 수락한 순서입니다. 같은 파일에 여러 실행을 append해도 `run_id + host_id + session_id + generation`으로 흐름을 구분합니다. 여러 머신의 중앙 수집에서는 배포 노드 식별자를 수집기에서 추가해야 합니다.
+
+`debug/info/warning/error/off` 최소 수준을 설정할 수 있습니다. 정상 수락·종료는 info, 규약 거절·잘못된 패킷·시간 초과는 warning, 전송 또는 호스트 오류는 error입니다. event·reason·error category는 최대 48바이트의 ASCII 식별자이며 긴 값은 잘림 표시(`truncated`), 비 ASCII 바이트는 `?` 치환 정책을 사용합니다. JSON의 따옴표·제어 문자는 escape합니다. 자유 형식 메시지·패킷 본문·nonce·주소·계정 정보는 기록하지 않습니다.
+
+반복되는 Ping·Pong·snapshot과 송신 대기는 건별로 출력하지 않습니다. 종료 시 누적 통계로 남겨 패킷 수에 비례한 로그 증가를 막습니다. 잘못된 접속이 대량 발생하는 상황의 접속·입력 속도 제한은 다음 별도 일감입니다.
+
+**큐와 실패 정책:** 생성 시 고정 크기 Record 큐를 할당합니다(기본 1,024개, 허용 1~65,536개). 생산자는 큐 갱신의 짧은 mutex 구간만 통과하고 동적 할당·JSON 변환·출력 I/O·큐 공간 대기를 하지 않습니다. lock-free나 실시간 실행을 보장하는 구조는 아닙니다. 큐가 가득 차면 중요도와 관계없이 새 로그를 버립니다. 수락한 로그는 전용 worker 하나가 순서대로 출력하며, sink 예외나 실패를 네트워크로 전파하거나 재시도하지 않습니다.
+
+`stats()`로 `accepted`, `written`, `write_failed`, `flush_failed`, `filtered`, `dropped_full`, `dropped_closed`, `queued`, `peak_queued`를 확인합니다. 실행 중 각 카운터는 개별 스냅샷이며, 생산자와 logger 종료 후에는 `accepted = written + write_failed`, `queued = 0`입니다. 종료 뒤의 `write`도 `dropped_closed`로 집계합니다. 오류 집계 자체를 같은 logger에 다시 넣지 않아 재귀적인 로그 폭주를 피합니다. 이 큐는 호스트의 네트워크 버퍼 예약량과 별도이며 진행 중 출력 한 개·JSON 문자열·stream 내부 버퍼도 별도입니다.
+
+**종료와 소유권:** 앱이 logger를 소유한 채 호스트 종료 통지와 I/O worker 정리를 먼저 마친 뒤, 네트워크 worker 밖에서 `logger.close()`를 호출합니다. close는 새 로그를 거절하고 이미 수락한 로그를 출력·flush한 다음 worker를 join하며, 중복·동시 호출도 지원합니다. 느리거나 멈춘 sink의 I/O는 안전하게 강제 취소할 수 없으므로 close의 완료 기한은 보장하지 않습니다. sink 내부에서 close를 호출하면 안 됩니다. logger 파괴와 공개 함수 호출을 겹치지 않게 하고, 빌린 stream은 logger보다 오래 유지해야 합니다.
+
+파일 sink는 append하며 매 레코드의 flush를 worker에서 수행합니다. flush는 디스크 영속화(fsync) 보장이 아닙니다. 파일 열기 실패는 앱 시작 단계에서 예외로 알리고, 실행 중 출력 실패는 카운터로 드러냅니다. 중앙 수집·검색·보관 정책과 파일 rotation은 배포 단계에서 구성합니다. 현재 직접 파일 출력은 외부 rotation에 맞춰 파일을 다시 여는 기능이 없으므로, 운영 수집에는 stdout/stderr sink 또는 수집기용 sink를 사용합니다.
+
+```sh
+# 소켓 선택 빌드 후 실행. 경로는 자신의 빌드 디렉터리에 맞춥니다.
+./out/socket-macos-debug/socket-session-demo
+./out/socket-macos-debug/network-load-check --scenario churn \
+  --snapshot-entities 256 --duration-ms 5000 --connections 16 --workers 4 \
+  --log-file network-events.jsonl --json network-report.json
+ctest --test-dir out/socket-macos-debug -R 'logging|socket_session.demo' --output-on-failure
+```
+
+부하 결과 JSON은 `logs_accepted`, `logs_written`, `logs_dropped`, `log_write_failures`, `log_flush_failures`도 기록합니다. `passed`는 네트워크 정합성 판정이므로 로그 상태는 별도로 확인합니다. 로그를 켠 부하 검사는 CI에 포함되며 `.jsonl`도 산출물로 보관합니다. 단위 검사는 escape·append·수준 필터·포화·출력 예외·종료 flush 실패·동시 생산/종료를, TCP 검사는 생명주기 순서·식별자·거절/시간 초과 사유·느리거나 실패하는 sink의 격리를 확인합니다.
 
 ## 아직 확정하지 않은 것
 

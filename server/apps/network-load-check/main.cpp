@@ -37,6 +37,7 @@ struct Options {
     int workers = 4;
     int snapshot_entities = 0;
     std::string json_path;
+    std::string log_path;
 };
 int number(const std::string& value) {
     int result{};
@@ -54,6 +55,7 @@ Options options(int argc, char** argv) {
         else if (key == "--connections") value.connections = number(argument);
         else if (key == "--workers") value.workers = number(argument);
         else if (key == "--snapshot-entities") value.snapshot_entities = number(argument);
+        else if (key == "--log-file") value.log_path = argument;
         else if (key == "--json") value.json_path = argument;
         else throw std::runtime_error("unknown option: " + key);
     }
@@ -245,7 +247,8 @@ struct Server {
     std::unique_ptr<n::SocketHost> host;
     std::vector<std::jthread> workers;
 
-    explicit Server(const Options& options) {
+    explicit Server(const Options& options, std::shared_ptr<mo::log::Logger> logger) {
+        config.socket.logger = std::move(logger);
         config.max_connections = static_cast<std::size_t>(options.connections);
         config.socket.session.enable_snapshot_probe = options.snapshot_entities != 0;
         if (options.snapshot_entities) config.socket.receive_buffer_bytes = 32768;
@@ -303,7 +306,9 @@ struct Server {
 };
 
 std::string run(const Options& opt) {
-    Server server(opt);
+    auto logger = opt.log_path.empty() ? nullptr :
+        std::make_shared<mo::log::Logger>(mo::log::Config{}, mo::log::file_sink(opt.log_path));
+    Server server(opt, logger);
     asio::io_context clients;
     Totals totals;
     using Group = std::vector<std::shared_ptr<Peer>>;
@@ -425,6 +430,8 @@ std::string run(const Options& opt) {
     if (clients.stopped()) clients.restart();
     clients.run();
     server.finish();
+    if (logger) logger->close();
+    const auto logs = logger ? logger->stats() : mo::log::Stats{};
     require(totals.scheduled == totals.sent + totals.skipped && totals.sent == totals.responses && totals.cancelled == 0,
             "request accounting mismatch");
     if (opt.scenario == "isolation")
@@ -453,6 +460,9 @@ std::string run(const Options& opt) {
          << ",\n  \"response_latency_p50_us\": " << totals.latency.percentile_us(50)
          << ",\n  \"response_latency_p99_us\": " << totals.latency.percentile_us(99)
          << ",\n  \"response_latency_max_us\": " << totals.latency.max_us()
+         << ",\n  \"logs_accepted\": " << logs.accepted << ",\n  \"logs_written\": " << logs.written
+         << ",\n  \"logs_dropped\": " << logs.dropped_full + logs.dropped_closed
+         << ",\n  \"log_write_failures\": " << logs.write_failed << ",\n  \"log_flush_failures\": " << logs.flush_failed
          << ",\n  \"latency_overflows\": " << totals.latency.overflows()
          << ",\n  \"connects_started\": " << totals.connects_started
          << ",\n  \"connects_completed\": " << totals.connects_completed

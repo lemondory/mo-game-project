@@ -1,5 +1,6 @@
 #include "socket_host.hpp"
 #include "framing.hpp"
+#include "log_test_support.hpp"
 #include <asio.hpp>
 #include <array>
 #include <atomic>
@@ -351,6 +352,94 @@ void churn() {
     check(closed == 1 && host.stats().active == 0 && host.stats().reserved_buffer_bytes == 0, "churn leaked slots");
 }
 
+
+void logging_events() {
+    auto state = std::make_shared<log_test::State>();
+    auto logger = std::make_shared<mo::log::Logger>(mo::log::Config{128}, std::make_unique<log_test::GateSink>(state));
+    log_test::Release release{state};
+    check(log_test::prime(*logger, *state), "log gate not entered");
+    n::HostConfig config; config.socket.logger = logger; config.socket.session.handshake_timeout = 100ms;
+    Fixture f(config); f.host->start();
+    auto& good = f.connect(); good.handshake();
+    f.until([&] { return good.packets.size() == 1; });
+    for (int i = 0; i < 3; ++i) good.send(wire(p::Ping{static_cast<std::uint64_t>(i)}));
+    f.until([&] { return good.packets.size() == 4; });
+    auto& bad = f.connect(); bad.handshake(99);
+    f.until([&] { return bad.closed; });
+    auto& invalid = f.connect();
+    const std::array<std::byte, 5> malformed{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{255}};
+    invalid.send(malformed); f.until([&] { return invalid.closed; });
+    auto& silent = f.connect(); f.until([&] { return silent.closed; });
+    f.finish();
+    // 다른 호스트도 같은 logger를 사용한다. host_id는 프로세스 내에서 겹치지 않는다.
+    Fixture other(config); other.host->start(); other.step(); other.finish();
+    state->open(); logger->close();
+    const auto stats = logger->stats();
+    check(stats.accepted == stats.written && !stats.dropped_full && !stats.dropped_closed, "unexpected log loss");
+    unsigned accepted = 0, rejected = 0, closed = 0, invalids = 0, timeouts = 0, hosts = 0;
+    std::set<std::string> host_ids;
+    for (const auto& line : state->lines) {
+        const auto contains = [&](std::string_view text) { return line.find(text) != std::string::npos; };
+        if (contains("\"event\":\"handshake_accepted\"")) {
+            ++accepted; check(contains("\"session_id\":1,") && contains("\"generation\":1,"), "session correlation");
+        }
+        if (contains("\"event\":\"handshake_rejected\"")) {
+            ++rejected; check(contains("\"reason\":\"build_mismatch\""), "rejection reason");
+        }
+        if (contains("\"event\":\"session_closed\"")) {
+            ++closed;
+            invalids += contains("\"reason\":\"invalid_packet\"") ? 1 : 0;
+            timeouts += contains("\"reason\":\"handshake_timeout\"") ? 1 : 0;
+            if (contains("\"session_id\":1,")) check(contains("\"frames\":4,"), "close aggregation");
+        }
+        if (contains("\"event\":\"host_closed\"")) {
+            ++hosts; check(contains("\"active\":0,") && contains("\"reserved_buffer_bytes\":0,"), "close before cleanup");
+            const auto start = line.find("\"host_id\":");
+            host_ids.insert(line.substr(start, line.find(',', start) - start));
+        }
+        check(!contains("client_nonce") && !contains("payload"), "packet content logged");
+    }
+    check(accepted == 1 && rejected == 1 && closed == 4 && invalids == 1 && timeouts == 1 && hosts == 2 && host_ids.size() == 2,
+          "missing/duplicate lifecycle log");
+    check(state->lines.size() == 1 + 6 + 4 * 2 + 2, "per-packet log amplification");
+}
+void logging_pressure() {
+    auto state = std::make_shared<log_test::State>();
+    auto logger = std::make_shared<mo::log::Logger>(mo::log::Config{1}, std::make_unique<log_test::GateSink>(state));
+    log_test::Release release{state};
+    check(log_test::prime(*logger, *state), "log gate not entered");
+    n::HostConfig config; config.socket.logger = logger;
+    Fixture f(config); f.host->start();
+    auto& peer = f.connect(); peer.handshake();
+    f.until([&] { return peer.packets.size() == 1; });
+    for (std::uint64_t i = 0; i < 32; ++i) peer.send(wire(p::Ping{i}));
+    f.until([&] { return peer.packets.size() == 33; });
+    f.finish();
+    check(logger->stats().dropped_full > 0 && logger->stats().peak_queued == 1,
+          "slow sink did not exercise bounded loss");
+    state->open(); logger->close();
+    check(logger->stats().accepted == logger->stats().written, "accepted logs lost at shutdown");
+    // 이미 닫힌 logger를 주입해도 세션은 정상 처리되어야 한다.
+    Fixture closed(config); closed.host->start(); auto& next = closed.connect(); next.handshake();
+    closed.until([&] { return next.packets.size() == 1; }); closed.finish();
+    check(logger->stats().dropped_closed > 0, "closed logger loss not counted");
+}
+
+void logging_failure() {
+    struct FailedSink final : mo::log::Sink {
+        bool write(std::string_view) override { throw std::runtime_error("disk unavailable"); }
+        bool flush() override { return false; }
+    };
+    auto logger = std::make_shared<mo::log::Logger>(mo::log::Config{128}, std::make_unique<FailedSink>());
+    n::HostConfig config; config.socket.logger = logger;
+    Fixture f(config); f.host->start(); auto& peer = f.connect(); peer.handshake();
+    f.until([&] { return peer.packets.size() == 1; });
+    peer.send(wire(p::Ping{42})); f.until([&] { return peer.packets.size() == 2; });
+    f.finish(); logger->close();
+    const auto stats = logger->stats();
+    check(stats.accepted > 0 && stats.write_failed == stats.accepted && stats.written == 0 && stats.flush_failed == 1,
+          "failed sink affected networking or hid errors");
+}
 } // 익명 네임스페이스 끝
 
 int main(int argc, char** argv) {
@@ -365,6 +454,9 @@ int main(int argc, char** argv) {
         else if (name == "callbacks") callbacks();
         else if (name == "invalid_config") invalid_config();
         else if (name == "multithread") multithread();
+        else if (name == "logging_failure") logging_failure();
+        else if (name == "logging_events") logging_events();
+        else if (name == "logging_pressure") logging_pressure();
         else if (name == "churn") churn();
         else throw std::runtime_error("unknown case");
         std::cout << "PASS " << name << '\n';
