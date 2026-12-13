@@ -1,7 +1,7 @@
 {
   "cpp-network": {
     "repository": "lemondory/cpp-network",
-    "commit": "6f4af48bf8791c4821235cdf3263f50a99dc0ab2"
+    "commit": "4488edb2d8035a6b354652fc05176df12736795f"
   },
   "asio": {
     "repository": "chriskohlhoff/asio",

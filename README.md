@@ -170,11 +170,13 @@ flowchart LR
 
 초기 소켓 통합 커밋 `278f8ae`는 2026-11-21 [원격 검증](https://github.com/lemondory/mo-game-project/actions/runs/44768364610)에서 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 **8개 구성 모두 CTest 49개를 통과**했습니다. 첫 Windows 검사에서는 즉시 종료를 EOF로만 가정한 테스트가 실패했습니다. 서버 종료를 기다릴 때만 연결 리셋도 허용하도록 수정했고, 응답 교환과 거절 ACK 전달·EOF 검사는 유지했습니다. 당시 의존성 cpp-network `75f8f7d`도 [독립 CI 8개 구성](https://github.com/lemondory/cpp-network/actions/runs/44767756982)이 모두 통과했습니다.
 
-종료 이벤트 연동 커밋 `078e3ec`은 cpp-network `66792b0`을 사용해 2026-11-21~22 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 49개를 통과**했습니다. 2026-11-22 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/45032390514)도 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 8개 구성에서 각각 49개를 통과했습니다. 거절 ACK 검사는 종료 기한을 30초로 설정하고 5초 안에 ACK·쓰기 완료 집계·EOF·종료 통지를 확인해, 기한 만료를 기다리지 않고 완료 이벤트로 끝나는지 검사합니다. 현재 고정한 `6f4af48`은 같은 네트워크 코드에 원격 검증 문서만 추가한 커밋입니다.
+종료 이벤트 연동 커밋 `078e3ec`은 cpp-network `66792b0`을 사용해 2026-11-21~22 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 49개를 통과**했습니다. 2026-11-22 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/45032390514)도 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 8개 구성에서 각각 49개를 통과했습니다. 거절 ACK 검사는 종료 기한을 30초로 설정하고 5초 안에 ACK·쓰기 완료 집계·EOF·종료 통지를 확인해, 기한 만료를 기다리지 않고 완료 이벤트로 끝나는지 검사합니다. 당시 고정한 `6f4af48`은 같은 네트워크 코드에 원격 검증 문서만 추가한 커밋입니다.
 
 다중 연결 호스트는 2026-11-26 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 59개를 통과**했습니다. 기존 49개에 호스트 검사 10개를 추가했습니다. 2026-12-12 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/48996282462)의 8개 구성에서도 모두 통과했습니다.
 
 부하 검증 브랜치는 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 63개를 통과**했습니다. 호스트까지의 기존 59개에 부하 시나리오 4개를 추가했습니다. 첫 원격 CI에서는 Windows의 `churn`·`burst`가 실패했습니다. Windows의 1ms 대기가 약 15ms로 늘어나 부하 생성기가 매 차례 새 Ping을 만들었고, 일시 연결이 미응답 0개 상태에 도달하지 못해 교체되지 않은 것이 원인이었습니다. 서버의 접속(약 0.3ms)·협상(약 4ms)은 정상이었습니다. 일시 연결이 첫 응답 뒤 새 요청을 만들지 않도록 고치고 접속·협상 지연을 보고서에 추가한 뒤, 2026-12-13 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101027591)의 8개 구성에서 모두 통과했습니다.
+
+cpp-network 고정 커밋은 `4488edb`로 올렸습니다. 이전 Listener는 accept 오류 한 번에 수락을 영구히 멈췄고, 호스트는 이를 `listener_error`로 받아 서버 전체를 종료했습니다. 이제 연결 하나만의 실패는 즉시, 파일 기술자 고갈(EMFILE 등)은 10ms~1s 간격으로 재시도하며, 복구할 수 없는 오류에서만 Listener가 종료됩니다. cpp-network는 기술자 한도를 실제로 소진하는 검사를 포함해 원격 8개 구성에서 각각 33개 검사를 통과했고, 이 게임 저장소의 소켓 통합 검사는 바뀌지 않았습니다.
 
 이 결과는 기능·오류 검사이며 실제 네트워크 성능이나 서비스 준비 상태의 검증은 아닙니다.
 
@@ -332,12 +334,12 @@ cmake --preset macos-debug -DCMAKE_PREFIX_PATH="$PWD/out/protobuf-install"
 
 ### 소켓 세션 통합 빌드 (선택)
 
-현재 브랜치의 cpp-network 고정 커밋 `6f4af48`은 원격 `develop`에 통합돼 있습니다. 아래 원격 clone 절차로 준비하거나, 기존 로컬 worktree에서는 다음과 같이 구성합니다.
+현재 브랜치의 cpp-network 고정 커밋 `4488edb`는 원격 `develop`에 통합돼 있습니다. 아래 원격 clone 절차로 준비하거나, 기존 로컬 worktree에서는 다음과 같이 구성합니다.
 
 ```sh
 # out/game-network-load에서 실행. 기존 작업 트리는 유지합니다.
 cmake --preset macos-debug -B ../game-load-debug -DMO_BUILD_SOCKET_SESSION=ON \
-  -DMO_CPP_NETWORK_SOURCE_DIR="$PWD/../network-drain-close" \
+  -DMO_CPP_NETWORK_SOURCE_DIR="$PWD/../network-develop" \
   -DCPP_NETWORK_ASIO_ROOT="$PWD/../../third-party/cpp-network/third-party/asio"
 cmake --build ../game-load-debug --parallel 4
 ctest --test-dir ../game-load-debug --output-on-failure --no-tests=error
@@ -380,6 +382,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | --- | --- | --- |
 | 연결 수락·접속 | cpp-network / [PR #1](https://github.com/lemondory/cpp-network/pull/1) | develop 통합, 원격 8개 구성 각각 21개 통과 |
 | 송신 완료·기한이 있는 종료 | cpp-network / [PR #2](https://github.com/lemondory/cpp-network/pull/2) | develop 통합, 원격 8개 구성 각각 31개 및 일반 빌드의 설치 소비자 2개 통과 |
+| 수락 오류 복구 | cpp-network / [PR #3](https://github.com/lemondory/cpp-network/pull/3), [PR #4](https://github.com/lemondory/cpp-network/pull/4) | develop 통합, 원격 8개 구성 각각 33개 및 설치 소비자 2개 통과(Windows는 기술자 소진 검사 제외) |
 | 소켓 세션·종료 이벤트 연결 | 게임 / [PR #2](https://github.com/lemondory/mo-game-project/pull/2), [PR #3](https://github.com/lemondory/mo-game-project/pull/3) | develop 통합, 원격 8개 구성 각각 49개 검사 통과 |
 | 다중 연결 관리 | 게임 / [PR #4](https://github.com/lemondory/mo-game-project/pull/4) | develop 통합, 원격 8개 구성 각각 59개 검사 통과 |
 | 다중 연결 검증 | 게임 / [PR #5](https://github.com/lemondory/mo-game-project/pull/5) | develop 통합, 원격 8개 구성 각각 63개 검사 통과 |
@@ -408,7 +411,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 ```sh
 # 위 소켓 빌드와 같은 의존성을 지정해 Release로 구성
 cmake --preset macos-release -B ../game-load-release -DMO_BUILD_SOCKET_SESSION=ON \
-  -DMO_CPP_NETWORK_SOURCE_DIR="$PWD/../network-drain-close" \
+  -DMO_CPP_NETWORK_SOURCE_DIR="$PWD/../network-develop" \
   -DCPP_NETWORK_ASIO_ROOT="$PWD/../../third-party/cpp-network/third-party/asio"
 cmake --build ../game-load-release --parallel 4
 ctest --test-dir ../game-load-release -L network_load --output-on-failure
