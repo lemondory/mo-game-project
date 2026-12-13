@@ -179,6 +179,10 @@ struct Peer : std::enable_shared_from_this<Peer> {
         if (!connected) return;
         flush(); receive();
         if (!ready || !generate) return;
+        // 일시 연결은 첫 응답 뒤 새 요청을 만들지 않고 미응답 요청만 회수한 뒤 교체된다.
+        // 한 차례가 요청 간격보다 길면(Windows의 1ms sleep은 약 15ms) 매 차례 새 요청이 생겨
+        // 미응답이 0인 순간이 오지 않고 교체가 멈춘다.
+        if (kind == Kind::transient && responses) return;
         if (kind == Kind::slow) {
             if (output.empty()) {
                 const auto ping = wire(p::Ping{1});
