@@ -13,7 +13,7 @@
   구현됨       구현됨        구현됨          구현됨           이후 연동       기반 구현됨
 ```
 
-메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이 브랜치는 호스트·부하·Protobuf 검사의 로컬 선행 커밋을 포함하고, 구조화 로그와 네트워크 이벤트 추적을 추가합니다. 이 기능들은 아직 로컬 작업 브랜치에 있습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
+메모리 loopback과 선택 빌드의 실제 로컬 소켓으로 `Handshake → 승인 ACK → Ping/Pong → 종료`를 검증합니다. 현재는 게임과 무관하게 정할 수 있는 네트워크 기반을 먼저 보완하고 있습니다. 연결 수락·접속과 송신 완료·정상 종료, 세션 종료 이벤트 연동은 두 저장소의 develop에 PR로 통합했습니다. 이어서 다중 연결 호스트·부하 검증·Protobuf 패킷·구조화 로그를 PR #4~#8로 develop에 통합했습니다. 계정 인증과 전투 판정은 아직 구현하지 않았습니다.
 
 네트워크 송수신은 별도 저장소인 [cpp-network](https://github.com/lemondory/cpp-network)에서 standalone Asio 기반으로 개발합니다. 바이트 송수신·대기량 제한·즉시 종료를 담당하며, 이 저장소의 `server/net/`이 그 위에 게임 세션을 연결합니다. [cpp-db](https://github.com/lemondory/cpp-db)는 드라이버 선택 전의 프로젝트 구조만 준비했습니다.
 
@@ -56,7 +56,7 @@ Axmol은 [공식 안정 LTS 계열](https://axmol.dev/)을 기준으로 선택�
 | 2D 전투 기반 | `feature/side-scroll-combat` | 바닥 좌표·높이, 이동·공격·피격·경직을 엔진 없이 검증 |
 | 2인 동기화 시제품 | `feature/axmol-combat-sync` | 두 클라이언트의 같은 방 플레이, 지연 조건에서 입력·예측·보정 및 서버 판정 확인 |
 
-각 일감은 develop을 기준으로 분기하고 PR로 통합합니다. 현재 호스트·부하 검증은 미게시 로컬 선행 커밋으로 연결돼 있으며, 후속 로컬 브랜치에도 이 의존성을 포함합니다. 원격 게시·병합은 사용자 지시 범위에서 진행합니다. 전투 transport는 현재 TCP를 기준선으로 검증한 뒤 지연·단절 측정으로 확정합니다.
+각 일감은 develop을 기준으로 분기하고 PR로 통합합니다. 전투 transport는 현재 TCP를 기준선으로 검증한 뒤 지연·단절 측정으로 확정합니다.
 
 ## 개발 방향
 
@@ -172,9 +172,9 @@ flowchart LR
 
 종료 이벤트 연동 커밋 `078e3ec`은 cpp-network `66792b0`을 사용해 2026-11-21~22 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 49개를 통과**했습니다. 2026-11-22 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/45032390514)도 macOS·Ubuntu·Windows Debug/Release와 Linux ASan·TSan의 8개 구성에서 각각 49개를 통과했습니다. 거절 ACK 검사는 종료 기한을 30초로 설정하고 5초 안에 ACK·쓰기 완료 집계·EOF·종료 통지를 확인해, 기한 만료를 기다리지 않고 완료 이벤트로 끝나는지 검사합니다. 현재 고정한 `6f4af48`은 같은 네트워크 코드에 원격 검증 문서만 추가한 커밋입니다.
 
-다중 연결 호스트는 2026-11-26 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 59개를 통과**했습니다. 기존 49개에 호스트 검사 10개를 추가했습니다. 이 기능 브랜치는 로컬 검증 상태이며 원격 CI는 아직 실행하지 않았습니다.
+다중 연결 호스트는 2026-11-26 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 59개를 통과**했습니다. 기존 49개에 호스트 검사 10개를 추가했습니다. 2026-12-12 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/48996282462)의 8개 구성에서도 모두 통과했습니다.
 
-부하 검증 브랜치는 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 63개를 통과**했습니다. 호스트까지의 기존 59개에 부하 시나리오 4개를 추가했습니다. 이 브랜치의 원격 CI는 아직 실행하지 않았습니다.
+부하 검증 브랜치는 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **CTest 63개를 통과**했습니다. 호스트까지의 기존 59개에 부하 시나리오 4개를 추가했습니다. 첫 원격 CI에서는 Windows의 `churn`·`burst`가 실패했습니다. Windows의 1ms 대기가 약 15ms로 늘어나 부하 생성기가 매 차례 새 Ping을 만들었고, 일시 연결이 미응답 0개 상태에 도달하지 못해 교체되지 않은 것이 원인이었습니다. 서버의 접속(약 0.3ms)·협상(약 4ms)은 정상이었습니다. 일시 연결이 첫 응답 뒤 새 요청을 만들지 않도록 고치고 접속·협상 지연을 보고서에 추가한 뒤, 2026-12-13 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101027591)의 8개 구성에서 모두 통과했습니다.
 
 이 결과는 기능·오류 검사이며 실제 네트워크 성능이나 서비스 준비 상태의 검증은 아닙니다.
 
@@ -368,7 +368,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | 단계 | 내용 | 상태 |
 | --- | --- | --- |
 | P0 | 기술 위험 확인: transport 후보 실험, Axmol 연동 가능성, 플랫폼 빌드 | 플랫폼 빌드 CI 통과, Asio TCP 경로 구현. Axmol 연동·최종 전투 transport 검증 남음 |
-| P1 | 런타임과 측정 기반: Room 실행기, 지연 분포, session 소유권, 부하 발생기 | 실행기·세션·소켓·다중 연결·부하 검사 구현 및 로컬 검증 완료. 호스트 정상 종료·속도 제한과 최신 기능의 원격 검증·통합 남음 |
+| P1 | 런타임과 측정 기반: Room 실행기, 지연 분포, session 소유권, 부하 발생기 | 실행기·세션·소켓·다중 연결·부하 검사·Protobuf 패킷·구조화 로그 구현, 원격 8개 구성 검증과 develop 통합 완료. 호스트 정상 종료·속도 제한 남음 |
 | P2 | UI 없이 끝까지 플레이: 파티·입장·전투·보상 영속화를 콘솔로 완주 | 미착수 |
 | P3 | 부하와 장애를 포함한 수평 확장: Directory·lease·배치·drain·노드 장애 | 미착수 |
 | P4 | Axmol 샘플 완성: 예측·보정·재접속 UX와 클라이언트 지표 | 미착수 |
@@ -381,10 +381,10 @@ ctest --test-dir out/socket-macos-debug --output-on-failure --no-tests=error
 | 연결 수락·접속 | cpp-network / [PR #1](https://github.com/lemondory/cpp-network/pull/1) | develop 통합, 원격 8개 구성 각각 21개 통과 |
 | 송신 완료·기한이 있는 종료 | cpp-network / [PR #2](https://github.com/lemondory/cpp-network/pull/2) | develop 통합, 원격 8개 구성 각각 31개 및 일반 빌드의 설치 소비자 2개 통과 |
 | 소켓 세션·종료 이벤트 연결 | 게임 / [PR #2](https://github.com/lemondory/mo-game-project/pull/2), [PR #3](https://github.com/lemondory/mo-game-project/pull/3) | develop 통합, 원격 8개 구성 각각 49개 검사 통과 |
-| 다중 연결 관리 | 게임 / feature/network-host | 세션 등록·해제, 연결 수·전체 버퍼 예약량 제한, 서버 전체 종료 구현; 로컬 4개 구성 각각 59개 검사 통과 |
-| 다중 연결 검증 | 게임 / feature/network-load-validation | 부하 실행기와 CI 검사 4개 구현; 로컬 4개 구성 각각 63개 검사 통과 |
-| Protobuf 네트워크 검사 | 게임 / feature/protobuf-network | v2 패킷·합성 snapshot·개수/크기 제한·TCP 부하 검사 구현, 검증 결과는 아래 참조 |
-| 구조화 로그 | 게임 / feature/structured-logging | 비동기 출력·종료 drain·이벤트 추적·유실 집계 구현; 로컬 검증 결과는 아래 참조 |
+| 다중 연결 관리 | 게임 / [PR #4](https://github.com/lemondory/mo-game-project/pull/4) | develop 통합, 원격 8개 구성 각각 59개 검사 통과 |
+| 다중 연결 검증 | 게임 / [PR #5](https://github.com/lemondory/mo-game-project/pull/5) | develop 통합, 원격 8개 구성 각각 63개 검사 통과 |
+| Protobuf 네트워크 검사 | 게임 / [PR #7](https://github.com/lemondory/mo-game-project/pull/7) | develop 통합, 원격 8개 구성 각각 소켓 75개·기본 45개 검사 통과 |
+| 구조화 로그 | 게임 / [PR #8](https://github.com/lemondory/mo-game-project/pull/8) | develop 통합, 원격 8개 구성 각각 소켓 85개·기본 51개 검사 통과 |
 | 호스트 정상 종료 | 게임 / feature/network-graceful-shutdown (예정) | 서버 전체 drain과 공통 종료 기한 보완 |
 | 접속·입력 속도 제한 | 게임 / feature/network-rate-limits (예정) | 요청량에 따른 CPU 점유 제한 정책과 검증 |
 
@@ -465,7 +465,7 @@ ctest --test-dir out/socket-macos-debug --output-on-failure
 
 JSON의 `snapshot_packet_bytes`는 관측한 snapshot 패킷 최대 크기(ID 포함, 길이 접두사 제외), `snapshot_entities`는 요청 개수입니다. 제어 모드는 둘 다 0입니다. 크기별 왕복 검사, 생성 타입과 DTO 상호 운용, 필수 값·잘못된 enum·깊은 입력·과다 반복 거절, 실제 TCP 분할·합쳐짐·역압·기본 비활성화·종료를 자동 검사합니다.
 
-2026-11-29 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **75개 검사 통과**. 고정 Protobuf·Abseil 소스에서 CI와 같은 옵션으로 정적 라이브러리를 빌드한 구성도 별도로 검사했습니다. 새 브랜치의 Windows·Linux 및 원격 CI 결과는 아직 없습니다.
+2026-11-29 로컬 macOS Debug·Release·ASan+UBSan·TSan에서 각각 **75개 검사 통과**. 고정 Protobuf·Abseil 소스에서 CI와 같은 옵션으로 정적 라이브러리를 빌드한 구성도 별도로 검사했습니다. 2026-12-13 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101214058)의 8개 구성에서 각각 75개, [기본 빌드 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101208424)의 8개 구성에서 각각 45개를 통과했습니다. Windows·Linux의 Protobuf 준비 단계도 이 실행에서 확인했습니다.
 
 Release 확장 실행은 4worker, 최대 16연결, 256개 개체(6,090바이트 패킷, 접두사 포함 6,094바이트)로 진행했습니다. JSON과 검사 로그는 로컬 `out/protobuf-network-results/`에 보관합니다.
 
@@ -513,6 +513,8 @@ ctest --test-dir out/socket-macos-debug -R 'logging|socket_session.demo' --outpu
 ```
 
 부하 결과 JSON은 `logs_accepted`, `logs_written`, `logs_dropped`, `log_write_failures`, `log_flush_failures`도 기록합니다. `passed`는 네트워크 정합성 판정이므로 로그 상태는 별도로 확인합니다. 로그를 켠 부하 검사는 CI에 포함되며 `.jsonl`도 산출물로 보관합니다. 단위 검사는 escape·append·수준 필터·포화·출력 예외·종료 flush 실패·동시 생산/종료를, TCP 검사는 생명주기 순서·식별자·거절/시간 초과 사유·느리거나 실패하는 sink의 격리를 확인합니다.
+
+2026-12-13 [원격 소켓 통합 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101214067)의 8개 구성에서 각각 85개, [기본 빌드 CI](https://github.com/lemondory/mo-game-project/actions/runs/49101214074)의 8개 구성에서 각각 51개를 통과했습니다. 로그 출력은 부하 검사와 함께 Windows·Linux·macOS에서 실행됩니다.
 
 ## 아직 확정하지 않은 것
 
