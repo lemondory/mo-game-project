@@ -26,6 +26,9 @@ using namespace std::chrono_literals;
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
 struct Options {
     std::string scenario = "soak";
     int duration_ms = 1000;
@@ -70,8 +73,21 @@ template<class T> std::vector<std::byte> wire(const T& message) {
 enum class Kind { healthy, slow, idle, transient };
 struct Totals {
     std::uint64_t scheduled{}, skipped{}, sent{}, responses{}, cancelled{}, slow_bytes{}, rotations{};
+    std::uint64_t connects_started{}, connects_completed{}, handshakes{};
     mo::Histogram latency;
+    // 접속 시작 → 연결 완료, 연결 완료 → 승인 ACK 수신. 운영체제별 접속 비용을 구분해 보기 위한 값이다.
+    mo::Histogram connect_latency, handshake_latency;
 };
+std::string latency_summary(const char* name, const mo::Histogram& histogram) {
+    return std::string(name) + " p50/p99/max us=" + std::to_string(histogram.percentile_us(50)) + "/" +
+           std::to_string(histogram.percentile_us(99)) + "/" + std::to_string(histogram.max_us());
+}
+std::string connection_summary(const Totals& totals) {
+    return "connects started/completed/ready=" + std::to_string(totals.connects_started) + "/" +
+           std::to_string(totals.connects_completed) + "/" + std::to_string(totals.handshakes) + ", " +
+           latency_summary("connect", totals.connect_latency) + ", " +
+           latency_summary("handshake", totals.handshake_latency);
+}
 
 // 부하 생성기는 하나의 스레드에서 실행한다. 소켓·출력·미응답 요청 모두 유한하다.
 // 응답과 독립적인 10ms 간격으로 정상 입력을 시도하며 밀린 입력은 skipped에 기록한다.
@@ -84,7 +100,7 @@ struct Peer : std::enable_shared_from_this<Peer> {
     std::size_t offset{};
     struct Request { std::uint64_t token; Clock::time_point due; };
     std::deque<Request> pending;
-    Clock::time_point connected_at = Clock::now(), next{};
+    Clock::time_point started_at = Clock::now(), connected_at{}, next{};
     bool connected = false, ready = false, done = false;
     p::SessionId id;
     std::uint64_t sequence{}, responses{};
@@ -94,10 +110,14 @@ struct Peer : std::enable_shared_from_this<Peer> {
         socket.open(tcp::v4());
         socket.set_option(tcp::no_delay(true));
         if (kind == Kind::slow) socket.set_option(asio::socket_base::receive_buffer_size(1024));
+        ++totals.connects_started;
         socket.async_connect(endpoint, [self = shared_from_this()](std::error_code error) {
             if (self->done) return;
             if (error) throw std::system_error(error, "load client connect");
             self->connected = true;
+            self->connected_at = Clock::now();
+            ++self->totals.connects_completed;
+            self->totals.connect_latency.record(self->connected_at - self->started_at);
             self->socket.non_blocking(true);
             if (self->kind != Kind::idle) self->output = wire(p::Handshake{p::wire_version, 0, 1});
         });
@@ -136,6 +156,8 @@ struct Peer : std::enable_shared_from_this<Peer> {
                     if (const auto* ack = std::get_if<p::HandshakeAck>(&*packet)) {
                         require(!ready && ack->status == p::HandshakeStatus::accepted && ack->session.valid(), "invalid handshake ACK");
                         ready = true; id = ack->session; next = Clock::now();
+                        ++totals.handshakes;
+                        totals.handshake_latency.record(next - connected_at);
                     } else if (const auto* pong = std::get_if<p::Pong>(&*packet)) {
                         require(ready && !pending.empty() && pong->echoed_sent_at_us == pending.front().token,
                                 "lost, duplicate or reordered response");
@@ -151,7 +173,9 @@ struct Peer : std::enable_shared_from_this<Peer> {
     }
     void step(bool generate) {
         if (done) return;
-        require(ready || kind == Kind::idle || Clock::now() - connected_at < 10s, "client handshake deadline");
+        require(ready || kind == Kind::idle || Clock::now() - started_at < 10s,
+                std::string(connected ? "client handshake deadline after connect: " :
+                                        "client handshake deadline before connect: ") + connection_summary(totals));
         if (!connected) return;
         flush(); receive();
         if (!ready || !generate) return;
@@ -354,7 +378,9 @@ std::string run(const Options& opt) {
         });
         require(totals.rotations == static_cast<std::uint64_t>(opt.connections * 2), "burst clients did not recover");
     } else if (opt.scenario == "churn") {
-        require(totals.rotations >= static_cast<std::uint64_t>(opt.connections), "churn did not exercise reconnects");
+        require(totals.rotations >= static_cast<std::uint64_t>(opt.connections),
+                "churn did not exercise reconnects: rotations=" + std::to_string(totals.rotations) + " in " +
+                std::to_string(elapsed_ms) + " ms, " + connection_summary(totals));
     }
     // 정상 요청을 모두 회수한 뒤 종료해 누락 응답을 취소로 가리지 않는다.
     until([&] {
@@ -394,7 +420,16 @@ std::string run(const Options& opt) {
          << ",\n  \"response_latency_p50_us\": " << totals.latency.percentile_us(50)
          << ",\n  \"response_latency_p99_us\": " << totals.latency.percentile_us(99)
          << ",\n  \"response_latency_max_us\": " << totals.latency.max_us()
-         << ",\n  \"latency_overflows\": " << totals.latency.overflows() << "\n}\n";
+         << ",\n  \"latency_overflows\": " << totals.latency.overflows()
+         << ",\n  \"connects_started\": " << totals.connects_started
+         << ",\n  \"connects_completed\": " << totals.connects_completed
+         << ",\n  \"handshakes\": " << totals.handshakes
+         << ",\n  \"connect_latency_p50_us\": " << totals.connect_latency.percentile_us(50)
+         << ",\n  \"connect_latency_p99_us\": " << totals.connect_latency.percentile_us(99)
+         << ",\n  \"connect_latency_max_us\": " << totals.connect_latency.max_us()
+         << ",\n  \"handshake_latency_p50_us\": " << totals.handshake_latency.percentile_us(50)
+         << ",\n  \"handshake_latency_p99_us\": " << totals.handshake_latency.percentile_us(99)
+         << ",\n  \"handshake_latency_max_us\": " << totals.handshake_latency.max_us() << "\n}\n";
     return json.str();
 }
 } // 익명 네임스페이스 끝
